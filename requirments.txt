@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+psutil
+requests
+instagrapi
+pydantic
+Pillow
+igrapiweb
