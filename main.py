@@ -139,6 +139,7 @@ MAX_RETRIES = 5
 
 active_tasks: dict = {}
 multi_gc_jobs: dict = {}
+forward_jobs: dict = {}
 group_creator_jobs: dict = {}
 ws_sessions: dict = {}
 sticker_sessions: dict = {}
@@ -3438,6 +3439,193 @@ def multi_gc_loop(job_id: str):
 
 # ======================== REQUEST SCHEMAS ========================
 
+# ======================== FORWARD SELECTED MESSAGE (repeat in GC) ========================
+# igrapiweb / instagrapi expose no native "forward" call, so this re-sends a COPY of the selected
+# text message on a timer (text messages only).
+
+FORWARD_MIN_CUSTOM_INTERVAL = 5.0     # seconds (custom interval floor)
+FORWARD_MAX_TEXT_LEN = 1000
+
+
+def is_forward_running(job_id: str) -> bool:
+    with tasks_lock:
+        return bool(forward_jobs.get(job_id, {}).get("running", False))
+
+
+def set_forward_running(job_id: str, running: bool):
+    with tasks_lock:
+        if job_id in forward_jobs:
+            forward_jobs[job_id]["running"] = running
+
+
+def log_forward(job_id: str, msg: str, sent_inc: int = 0):
+    global GLOBAL_MESSAGES_SENT
+    with tasks_lock:
+        job = forward_jobs.get(job_id)
+        if not job:
+            return
+        if sent_inc > 0:
+            job["msg_count"] += sent_inc
+            GLOBAL_MESSAGES_SENT += sent_inc
+        job["last_event"] = msg
+        job["last_update"] = datetime.now().strftime("%H:%M:%S")
+    append_panel_log(f"FWD {job_id}", msg)
+
+
+def _forward_sleep(job_id: str, seconds: float):
+    slept = 0.0
+    while slept < seconds and is_forward_running(job_id):
+        step = min(1.0, seconds - slept)
+        time.sleep(step)
+        slept += step
+
+
+def fetch_thread_messages(cl, session_id: Optional[str], ua: Optional[str], tid_str: str, limit: int = 25) -> list[dict]:
+    """Recent messages of one thread, newest first: id / sender / is_me / type / text / time / forwardable."""
+    out: list[dict] = []
+    limit = max(5, min(int(limit), 50))
+
+    def _fmt(ts) -> str:
+        try:
+            if isinstance(ts, (int, float)):
+                ts = datetime.fromtimestamp(ts / 1_000_000 if ts > 1e14 else ts)
+            return ts.strftime("%d %b %H:%M")
+        except Exception:
+            return ""
+
+    if cl is not None:
+        msgs = cl.direct_messages(int(tid_str), amount=limit)
+        my_id = str(getattr(cl, "user_id", "") or "")
+        for m in msgs:
+            text = (getattr(m, "text", None) or "").strip()
+            mtype = str(getattr(m, "item_type", None) or "text")
+            sender = str(getattr(m, "user_id", "") or "")
+            is_me = bool(getattr(m, "is_sent_by_viewer", False)) or (bool(my_id) and sender == my_id)
+            out.append({
+                "id": str(m.id), "sender": sender, "is_me": is_me, "type": mtype, "text": text,
+                "time": _fmt(getattr(m, "timestamp", None)),
+                "forwardable": bool(text) and mtype == "text",
+            })
+        return out
+
+    sid = clean_session_id(session_id or "")
+    if not sid:
+        raise RuntimeError("Missing login / session ID.")
+    my_id = sid.replace("%3A", ":").split(":")[0]
+    headers = {
+        "User-Agent": ua or random.choice(WS_UA_POOL),
+        "X-IG-App-ID": "936619743392459",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": f"https://www.instagram.com/direct/t/{tid_str}/",
+    }
+    last_err = ""
+    for base in ("https://www.instagram.com", "https://i.instagram.com"):
+        try:
+            resp = requests.get(
+                f"{base}/api/v1/direct_v2/threads/{tid_str}/?limit={limit}",
+                headers=headers, cookies={"sessionid": sid}, timeout=12,
+            )
+            if resp.status_code != 200:
+                last_err = f"HTTP {resp.status_code}"
+                continue
+            items = (resp.json().get("thread") or {}).get("items") or []
+            for it in items[:limit]:
+                text = str(it.get("text") or "").strip()
+                mtype = str(it.get("item_type") or "text")
+                sender = str(it.get("user_id") or "")
+                out.append({
+                    "id": str(it.get("item_id") or ""), "sender": sender,
+                    "is_me": bool(my_id) and sender == my_id, "type": mtype, "text": text,
+                    "time": _fmt(it.get("timestamp")),
+                    "forwardable": bool(text) and mtype == "text",
+                })
+            return out
+        except Exception as exc:
+            last_err = str(exc)[:80]
+    raise RuntimeError(last_err or "empty response")
+
+
+def forward_loop(job_id: str):
+    with tasks_lock:
+        job = forward_jobs.get(job_id)
+        if not job:
+            return
+        cl = job.get("client")
+        session_id = job.get("session_id")
+        ua = job.get("ua") or random.choice(WS_UA_POOL)
+        thread_ids = list(job["thread_ids"])
+        text = job["text"]
+        speed_mode = job.get("speed_mode", "slow")
+        interval = job.get("interval_sec")
+        max_count = job.get("max_count")
+
+    def _delay() -> float:
+        if interval:
+            return max(FORWARD_MIN_CUSTOM_INTERVAL, interval * random.uniform(0.9, 1.15))
+        return next_delay(speed_mode)
+
+    sent_total = 0
+    finished_by_count = False
+    log_forward(job_id, f"Started ({len(thread_ids)} GC(s), {'custom ' + str(interval) + 's' if interval else speed_mode})")
+
+    while is_forward_running(job_id) and not finished_by_count:
+        for tid_str in thread_ids:
+            if not is_forward_running(job_id):
+                break
+            ok, last_err = False, ""
+            for attempt in range(1, MAX_RETRIES + 1):
+                if not is_forward_running(job_id):
+                    break
+                try:
+                    if cl is not None:
+                        cl.direct_send(text, thread_ids=[int(tid_str)])
+                    elif session_id:
+                        s_ok, _, s_err = _send_and_rename_ws_gc(
+                            session_id=session_id, ua=ua, tid_str=tid_str, text_body=text, nc_title=None,
+                        )
+                        if not s_ok:
+                            raise RuntimeError(s_err or "send failed")
+                    else:
+                        raise RuntimeError("No sender client or session")
+                    ok = True
+                    break
+                except Exception as exc:
+                    last_err = str(exc)[:45]
+                    wait = min(30 * attempt, 120)
+                    log_forward(job_id, f"Retry {attempt}/{MAX_RETRIES} ({last_err}) in {wait}s")
+                    _forward_sleep(job_id, wait)
+
+            if ok:
+                sent_total += 1
+                suffix = f"/{max_count}" if max_count else ""
+                log_forward(job_id, f"Forwarded to {tid_str} ({sent_total}{suffix})", sent_inc=1)
+                if max_count and sent_total >= max_count:
+                    finished_by_count = True
+                    break
+            elif is_forward_running(job_id):
+                log_forward(job_id, f"Skipped {tid_str}: {last_err}")
+
+            if not is_forward_running(job_id):
+                break
+            d = _delay()
+            log_forward(job_id, f"Next in {d:.1f}s")
+            _forward_sleep(job_id, d)
+
+    set_forward_running(job_id, False)
+    log_forward(job_id, f"Finished ({sent_total} sent)" if finished_by_count else "Stopped")
+
+
+class StartForwardReq(BaseModel):
+    username: Optional[str] = None
+    ws_uid: Optional[str] = None
+    session_id: Optional[str] = None
+    thread_ids: list[str]
+    text: str
+    speed_mode: Optional[str] = "slow"
+    interval_sec: Optional[float] = None
+    max_count: Optional[int] = None
+
+
 class SessionLoginReq(BaseModel):
     session_id: str
 
@@ -3648,6 +3836,7 @@ async def api_state(x_panel_token: Optional[str] = Header(default=None), token: 
 
     tasks_view = []
     multi_gc_view = []
+    forward_view = []
     creator_view = []
     running_count = 0
 
@@ -3684,6 +3873,22 @@ async def api_state(x_panel_token: Optional[str] = Header(default=None), token: 
                 }
                 for jid, j in multi_gc_jobs.items()
             ]
+            forward_view = [
+                {
+                    "job_id": jid,
+                    "label": j.get("label", ""),
+                    "preview": j.get("preview", ""),
+                    "thread_ids": [str(x) for x in j.get("thread_ids", [])],
+                    "speed_mode": j.get("speed_mode", "slow"),
+                    "interval_sec": j.get("interval_sec"),
+                    "max_count": j.get("max_count"),
+                    "running": bool(j.get("running", False)),
+                    "msg_count": j.get("msg_count", 0),
+                    "last_event": j.get("last_event", ""),
+                    "last_update": j.get("last_update", ""),
+                }
+                for jid, j in forward_jobs.items()
+            ]
             creator_view = [
                 {
                     "job_id": jid,
@@ -3701,6 +3906,7 @@ async def api_state(x_panel_token: Optional[str] = Header(default=None), token: 
             running_count = (
                 sum(1 for t in active_tasks.values() if t.get("running"))
                 + sum(1 for j in multi_gc_jobs.values() if j.get("running"))
+                + sum(1 for j in forward_jobs.values() if j.get("running"))
             )
         finally:
             tasks_lock.release()
@@ -3807,6 +4013,7 @@ async def api_state(x_panel_token: Optional[str] = Header(default=None), token: 
         "is_custom_template": os.path.exists(TEMPLATE_FILE),
         "tasks": tasks_view,
         "multi_gc_jobs": multi_gc_view,
+        "forward_jobs": forward_view,
         "group_creator_jobs": creator_view,
         "ws_sessions": ws_view,
         "sticker_sessions": sticker_view,
@@ -4940,6 +5147,98 @@ def api_stop_multi_gc(
     return {"ok": True, "job_id": job_id}
 
 
+@app.get("/api/forward/messages")
+def api_forward_messages(
+    thread_id: str,
+    username: Optional[str] = None,
+    ws_uid: Optional[str] = None,
+    session_id: Optional[str] = None,
+    limit: int = 25,
+    x_panel_token: Optional[str] = Header(default=None),
+    token: Optional[str] = None,
+):
+    verify_auth(x_panel_token, token)
+    tids = parse_thread_ids([thread_id])
+    if not tids:
+        raise HTTPException(status_code=400, detail="A valid numeric GC thread ID is required.")
+    try:
+        cl, sid, ua, _label = _resolve_sender_auth(username, ws_uid, session_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    try:
+        msgs = fetch_thread_messages(cl, sid, ua, tids[0], limit)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not load messages: {str(exc)[:120]}")
+    return {"ok": True, "thread_id": tids[0], "messages": msgs}
+
+
+@app.post("/api/forward/start")
+def api_forward_start(
+    body: StartForwardReq,
+    x_panel_token: Optional[str] = Header(default=None),
+    token: Optional[str] = None,
+):
+    verify_auth(x_panel_token, token)
+    tids = parse_thread_ids(body.thread_ids)
+    text = (body.text or "").strip()
+    speed = (body.speed_mode or "slow").strip().lower()
+    interval = body.interval_sec
+    max_count = body.max_count
+
+    if speed not in ("slow", "fast"):
+        raise HTTPException(status_code=400, detail="speed_mode must be 'slow' or 'fast'.")
+    if not tids:
+        raise HTTPException(status_code=400, detail="Select or enter at least 1 valid numeric GC thread ID.")
+    if not text:
+        raise HTTPException(status_code=400, detail="Select a message (or type the text) to forward.")
+    if len(text) > FORWARD_MAX_TEXT_LEN:
+        raise HTTPException(status_code=400, detail=f"Message is too long (max {FORWARD_MAX_TEXT_LEN} characters).")
+    if interval is not None and not (FORWARD_MIN_CUSTOM_INTERVAL <= interval <= 3600):
+        raise HTTPException(status_code=400, detail=f"Custom interval must be {FORWARD_MIN_CUSTOM_INTERVAL:g}-3600 seconds.")
+    if max_count is not None and not (1 <= max_count <= 10000):
+        raise HTTPException(status_code=400, detail="Count must be between 1 and 10000.")
+
+    try:
+        cl, sid, ua, label = _resolve_sender_auth(body.username, body.ws_uid, body.session_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    job_id = f"F{uuid.uuid4().hex[:6].upper()}"
+    with tasks_lock:
+        forward_jobs[job_id] = {
+            "job_id": job_id,
+            "client": cl,
+            "session_id": sid,
+            "ua": ua,
+            "label": label,
+            "thread_ids": tids,
+            "text": text,
+            "preview": text[:60],
+            "speed_mode": speed,
+            "interval_sec": interval,
+            "max_count": max_count,
+            "running": True,
+            "msg_count": 0,
+            "last_event": f"Queued ({len(tids)} GC(s))",
+            "last_update": datetime.now().strftime("%H:%M:%S"),
+        }
+
+    threading.Thread(target=forward_loop, args=(job_id,), daemon=True).start()
+    return {"ok": True, "job_id": job_id, "thread_ids": tids, "speed_mode": speed,
+            "interval_sec": interval, "max_count": max_count}
+
+
+@app.post("/api/forward/{job_id}/stop")
+def api_forward_stop(
+    job_id: str,
+    x_panel_token: Optional[str] = Header(default=None),
+    token: Optional[str] = None,
+):
+    verify_auth(x_panel_token, token)
+    set_forward_running(job_id, False)
+    return {"ok": True, "job_id": job_id}
+
+
 @app.post("/api/tasks/stop-all")
 def api_stop_all(x_panel_token: Optional[str] = Header(default=None), token: Optional[str] = None):
     verify_auth(x_panel_token, token)
@@ -4947,6 +5246,8 @@ def api_stop_all(x_panel_token: Optional[str] = Header(default=None), token: Opt
         for info in active_tasks.values():
             info["running"] = False
         for job in multi_gc_jobs.values():
+            job["running"] = False
+        for job in forward_jobs.values():
             job["running"] = False
         for job in group_creator_jobs.values():
             job["running"] = False
@@ -5275,6 +5576,55 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
 
       <div id="multiGcJobsList" class="muted" style="margin-top:10px;">No Multi-GC sender jobs yet.</div>
+    </div>
+
+    <div class="card">
+      <h2>3b. Forward Selected Message (Repeat in GC)</h2>
+      <div class="muted">Pick a message from the GC, then it is sent again and again into that GC. Text messages only. This re-sends a copy of the text; Instagram's own "Forwarded" label isn't available through igrapiweb. Fast and slow use the same timing as the other senders.</div>
+
+      <div class="grid-2" style="margin-top:8px;">
+        <div>
+          <label>WS Session / Login</label>
+          <select id="fwdLoginSelect"></select>
+
+          <label>GC Thread ID(s) (blank = Selected Thread IDs from section 2). Messages are loaded from the first one.</label>
+          <input id="fwdThreadIds" placeholder="Paste GC thread ID(s), or use Fetch GCs / Copy Selected" />
+          <div class="row">
+            <button class="secondary" onclick="fwdCopySelected()">Copy Selected GCs</button>
+            <button class="secondary" onclick="globalFetchChats('fwdThreadIds', true)">🌐 Fetch GCs</button>
+            <button onclick="loadForwardMessages()">Load Messages</button>
+            <span class="muted" id="fwdMsgStatus"></span>
+          </div>
+          <div id="fwdMessagesBox" class="picker-box"></div>
+        </div>
+        <div>
+          <label>Message to repeat (click a message on the left, or type / edit it here)</label>
+          <textarea id="fwdText" rows="4" placeholder="Selected message text appears here"></textarea>
+
+          <div class="two-col-inline">
+            <div>
+              <label>Speed</label>
+              <select id="fwdSpeed">
+                <option value="fast">Fast (8–10s)</option>
+                <option value="slow" selected>Slow (50–60s)</option>
+              </select>
+            </div>
+            <div>
+              <label>Custom interval, seconds (optional, min 5, overrides speed)</label>
+              <input id="fwdInterval" type="number" min="5" max="3600" placeholder="e.g. 20" />
+            </div>
+          </div>
+
+          <label>Stop after this many sends (optional)</label>
+          <input id="fwdCount" type="number" min="1" max="10000" placeholder="blank = keep going until stopped" />
+        </div>
+      </div>
+
+      <div class="row">
+        <button onclick="startForward()">Start Forward Loop</button>
+      </div>
+
+      <div id="fwdJobsList" class="muted" style="margin-top:10px;">No forward jobs yet.</div>
     </div>
 
     <div class="grid-2">
@@ -5709,7 +6059,7 @@ HTML_PAGE = """<!DOCTYPE html>
       try {
         let rawSel = document.getElementById("taskAccount")?.value || "";
         if (!rawSel) {
-          for (const id of ["mgcLoginSelect", "inviteAccount", "gcCreatorAccount", "addMemberAccount"]) {
+          for (const id of ["mgcLoginSelect", "fwdLoginSelect", "inviteAccount", "gcCreatorAccount", "addMemberAccount"]) {
             const v = document.getElementById(id)?.value || "";
             if (v) {
               rawSel = v.startsWith("ws:") || v.startsWith("ig:") ? v : `ig:${v}`;
@@ -5731,7 +6081,7 @@ HTML_PAGE = """<!DOCTYPE html>
         const filtered = onlyGroups ? allItems.filter(t => Boolean(t.is_group)) : allItems;
         loadedThreads = filtered.length ? filtered : allItems;
         renderThreadPicker();
-        const ids = loadedThreads.map(t => String(t.id).trim()).filter(s => /^\d+$/.test(s));
+        const ids = loadedThreads.map(t => String(t.id).trim()).filter(s => /^\\d+$/.test(s));
         if (targetInputId && ids.length) {
           const inp = document.getElementById(targetInputId);
           if (inp) {
@@ -5817,7 +6167,7 @@ HTML_PAGE = """<!DOCTYPE html>
           }
         }
       }
-      for (const id of ["mgcLoginSelect", "inviteAccount"]) {
+      for (const id of ["mgcLoginSelect", "fwdLoginSelect", "inviteAccount"]) {
         const el = document.getElementById(id);
         if (el && Array.from(el.options).some(o => o.value === val)) {
           el.value = val;
@@ -5918,10 +6268,22 @@ HTML_PAGE = """<!DOCTYPE html>
         }
         refreshSessionIdDropdowns(knownServerSids, serverLabelMap);
         const mgcJobs = data.multi_gc_jobs || [];
+        const fwdJobs = data.forward_jobs || [];
         const cJobs = data.group_creator_jobs || [];
         const stdTasks = data.tasks || [];
 
         const runningItems = [];
+        for (const j of fwdJobs) {
+          if (j.running) {
+            runningItems.push({
+              kind: "Forward",
+              id: j.job_id,
+              title: `${escapeHtml(j.label || "")} · <strong>${escapeHtml(j.preview || "")}</strong>`,
+              meta: `GCs: ${(j.thread_ids || []).length} · Sent: ${j.msg_count || 0} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})`,
+              stopHtml: `<button class="danger" onclick="stopForward('${escapeHtml(j.job_id)}')">Stop</button>`,
+            });
+          }
+        }
         for (const t of stdTasks) {
           if (t.running) {
             runningItems.push({
@@ -6017,7 +6379,7 @@ HTML_PAGE = """<!DOCTYPE html>
           loginOptions.push({ val: `ig:${u}`, text: `@${u} (saved)` });
         }
 
-        for (const id of ["taskAccount", "mgcLoginSelect", "inviteAccount"]) {
+        for (const id of ["taskAccount", "mgcLoginSelect", "fwdLoginSelect", "inviteAccount"]) {
           const sel = document.getElementById(id);
           const prev = sel.value;
           sel.innerHTML = loginOptions.map(o => `<option value="${escapeHtml(o.val)}">${escapeHtml(o.text)}</option>`).join("");
@@ -6059,6 +6421,24 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div class="muted">GCs: ${(j.thread_ids || []).length} · Sent: ${j.msg_count} · NC: ${j.rename_count} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
               </div>
               ${j.running ? `<button class="danger" onclick="stopMultiGc('${escapeHtml(j.job_id)}')">Stop</button>` : ""}
+            </div>
+          `).join("");
+        }
+
+        const fwdBox = document.getElementById("fwdJobsList");
+        if (!fwdJobs.length) {
+          fwdBox.innerHTML = `<div class="muted">No forward jobs yet.</div>`;
+        } else {
+          fwdBox.innerHTML = fwdJobs.map(j => `
+            <div class="list-item">
+              <div>
+                <div><strong>${escapeHtml(j.job_id)}</strong> · ${escapeHtml(j.label)} · <strong>${escapeHtml(j.preview)}</strong>
+                  <span class="badge ${j.running ? "on" : "off"}">${j.running ? "RUNNING" : "STOPPED"}</span>
+                  <span class="badge speed-badge">${j.interval_sec ? escapeHtml(String(j.interval_sec)) + "S" : escapeHtml((j.speed_mode || "slow").toUpperCase())}</span>
+                </div>
+                <div class="muted">GCs: ${(j.thread_ids || []).length} · Sent: ${j.msg_count}${j.max_count ? " / " + j.max_count : ""} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
+              </div>
+              ${j.running ? `<button class="danger" onclick="stopForward('${escapeHtml(j.job_id)}')">Stop</button>` : ""}
             </div>
           `).join("");
         }
@@ -6324,6 +6704,93 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!tids.length) return showToast("Fetch & pick chats in section 2 first", true);
       document.getElementById(inputId).value = tids.join(", ");
       showToast(`Filled with ${tids.length} thread ID(s)`);
+    }
+
+    let fwdLoadedMessages = [];
+
+    function fwdThreadList() {
+      const raw = document.getElementById("fwdThreadIds").value.trim();
+      return raw ? parseThreadStringList(raw) : getSelectedThreadStrings();
+    }
+
+    function fwdCopySelected() {
+      const tids = getSelectedThreadStrings();
+      if (!tids.length) return showToast("Select or enter GC thread IDs first", true);
+      document.getElementById("fwdThreadIds").value = tids.join(", ");
+      showToast(`Copied ${tids.length} GC ID(s)`);
+    }
+
+    async function loadForwardMessages() {
+      const status = document.getElementById("fwdMsgStatus");
+      try {
+        const tids = fwdThreadList();
+        if (!tids.length) return showToast("Pick or enter a GC thread ID first", true);
+        const parsed = parseSelectedLogin(document.getElementById("fwdLoginSelect").value);
+        const params = new URLSearchParams({ thread_id: tids[0], limit: "30" });
+        if (parsed.ws_uid) params.set("ws_uid", parsed.ws_uid);
+        if (parsed.username) params.set("username", parsed.username);
+        const sidOverride = (document.getElementById("globalSessionId")?.value || "").trim();
+        if (!parsed.ws_uid && !parsed.username && sidOverride) params.set("session_id", sidOverride);
+        status.textContent = "Loading...";
+        const { data } = await api(`/api/forward/messages?${params.toString()}`, "GET", null, 60000);
+        fwdLoadedMessages = data.messages || [];
+        renderForwardMessages();
+        status.textContent = `${fwdLoadedMessages.length} message(s) loaded`;
+      } catch (e) {
+        status.textContent = "";
+        showToast(e.message, true);
+      }
+    }
+
+    function renderForwardMessages() {
+      const box = document.getElementById("fwdMessagesBox");
+      if (!fwdLoadedMessages.length) { box.innerHTML = `<div class="muted">No messages found.</div>`; return; }
+      box.innerHTML = fwdLoadedMessages.map((m, i) => {
+        const who = m.is_me ? "You" : `ID ${escapeHtml(m.sender || "?")}`;
+        const short = (m.text || "").length > 160 ? m.text.slice(0, 160) + "…" : (m.text || "");
+        const body = m.text ? escapeHtml(short) : `<span class="muted">[${escapeHtml(m.type || "media")}] can't be forwarded</span>`;
+        return `<button type="button" class="pick-btn secondary" ${m.forwardable ? "" : "disabled"} onclick="selectForwardMessage(${i})">
+          <span><strong>${who}</strong> · <span class="muted">${escapeHtml(m.time || "")}</span><br/>${body}</span>
+        </button>`;
+      }).join("");
+    }
+
+    function selectForwardMessage(i) {
+      const m = fwdLoadedMessages[i];
+      if (!m || !m.text) return;
+      document.getElementById("fwdText").value = m.text;
+      showToast("Message selected");
+    }
+
+    async function startForward() {
+      try {
+        const parsed = parseSelectedLogin(document.getElementById("fwdLoginSelect").value);
+        const thread_ids = fwdThreadList();
+        const text = document.getElementById("fwdText").value.trim();
+        if (!thread_ids.length) return showToast("Pick or enter at least 1 GC thread ID", true);
+        if (!text) return showToast("Select a message (or type the text) to forward", true);
+        const intervalRaw = document.getElementById("fwdInterval").value.trim();
+        const countRaw = document.getElementById("fwdCount").value.trim();
+        const { data } = await api("/api/forward/start", "POST", {
+          username: parsed.username,
+          ws_uid: parsed.ws_uid,
+          thread_ids,
+          text,
+          speed_mode: document.getElementById("fwdSpeed").value,
+          interval_sec: intervalRaw ? Number(intervalRaw) : null,
+          max_count: countRaw ? parseInt(countRaw, 10) : null,
+        });
+        showToast(`Started forward ${data.job_id}`);
+        refreshState();
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    async function stopForward(jobId) {
+      try {
+        await api(`/api/forward/${encodeURIComponent(jobId)}/stop`, "POST");
+        showToast(`Stopped forward ${jobId}`);
+        refreshState();
+      } catch (e) { showToast(e.message, true); }
     }
 
     async function startMultiGc() {
