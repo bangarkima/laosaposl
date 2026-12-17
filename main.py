@@ -3439,9 +3439,11 @@ def multi_gc_loop(job_id: str):
 
 # ======================== REQUEST SCHEMAS ========================
 
-# ======================== FORWARD SELECTED MESSAGE (WebSocket Forwarder) ========================
+# ======================== FORWARD SELECTED MESSAGE (repeat in GC) ========================
+# igrapiweb / instagrapi expose no native "forward" call, so this re-sends a COPY of the selected
+# text message on a timer (text messages only).
 
-FORWARD_MIN_DELAY = 0.05
+FORWARD_MIN_CUSTOM_INTERVAL = 5.0     # seconds (custom interval floor)
 FORWARD_MAX_TEXT_LEN = 1000
 
 
@@ -3473,38 +3475,13 @@ def log_forward(job_id: str, msg: str, sent_inc: int = 0):
 def _forward_sleep(job_id: str, seconds: float):
     slept = 0.0
     while slept < seconds and is_forward_running(job_id):
-        step = min(0.25, seconds - slept)
+        step = min(1.0, seconds - slept)
         time.sleep(step)
         slept += step
 
 
-def _extract_item_preview(it: dict) -> tuple[str, str]:
-    """Return (mtype, human_readable_preview) for any Direct item."""
-    mtype = str(it.get("item_type") or "text")
-    text = str(it.get("text") or "").strip()
-    if text:
-        return mtype, text
-    if mtype == "media_share" and isinstance(it.get("media_share"), dict):
-        cap = ((it["media_share"].get("caption") or {}).get("text") or "").strip()
-        return mtype, f"[Post] {cap[:80]}" if cap else "[Shared Post]"
-    if mtype == "clip" and isinstance(it.get("clip"), dict):
-        clip_obj = it["clip"].get("clip") or it["clip"]
-        cap = ((clip_obj.get("caption") or {}).get("text") or "").strip()
-        return mtype, f"[Reel] {cap[:80]}" if cap else "[Shared Reel]"
-    if mtype in ("media", "raven_media"):
-        return mtype, "[Photo / Video]"
-    if mtype == "voice_media":
-        return mtype, "[Voice Note]"
-    if mtype == "animated_media":
-        return mtype, "[GIF / Sticker]"
-    if mtype == "link" and isinstance(it.get("link"), dict):
-        url = (it["link"].get("text") or (it["link"].get("link_context") or {}).get("link_url") or "").strip()
-        return mtype, url or "[Link]"
-    return mtype, f"[{mtype}]"
-
-
 def fetch_thread_messages(cl, session_id: Optional[str], ua: Optional[str], tid_str: str, limit: int = 25) -> list[dict]:
-    """Recent messages of one thread, newest first, with item_id & client_context for native forwarding."""
+    """Recent messages of one thread, newest first: id / sender / is_me / type / text / time / forwardable."""
     out: list[dict] = []
     limit = max(5, min(int(limit), 50))
 
@@ -3516,177 +3493,86 @@ def fetch_thread_messages(cl, session_id: Optional[str], ua: Optional[str], tid_
         except Exception:
             return ""
 
+    if cl is not None:
+        msgs = cl.direct_messages(int(tid_str), amount=limit)
+        my_id = str(getattr(cl, "user_id", "") or "")
+        for m in msgs:
+            text = (getattr(m, "text", None) or "").strip()
+            mtype = str(getattr(m, "item_type", None) or "text")
+            sender = str(getattr(m, "user_id", "") or "")
+            is_me = bool(getattr(m, "is_sent_by_viewer", False)) or (bool(my_id) and sender == my_id)
+            out.append({
+                "id": str(m.id), "sender": sender, "is_me": is_me, "type": mtype, "text": text,
+                "time": _fmt(getattr(m, "timestamp", None)),
+                "forwardable": bool(text) and mtype == "text",
+            })
+        return out
+
     sid = clean_session_id(session_id or "")
-    if not sid and cl is not None:
-        sid = clean_session_id(getattr(cl, "sessionid", "") or "")
-
-    if sid:
-        my_id = sid.replace("%3A", ":").split(":")[0]
-        headers = {
-            "User-Agent": ua or random.choice(WS_UA_POOL),
-            "X-IG-App-ID": "936619743392459",
-            "Accept": "application/json, text/plain, */*",
-            "Referer": f"https://www.instagram.com/direct/t/{tid_str}/",
-        }
-        last_err = ""
-        for base in ("https://www.instagram.com", "https://i.instagram.com"):
-            try:
-                resp = requests.get(
-                    f"{base}/api/v1/direct_v2/threads/{tid_str}/?limit={limit}",
-                    headers=headers, cookies={"sessionid": sid}, timeout=12,
-                )
-                if resp.status_code != 200:
-                    last_err = f"HTTP {resp.status_code}"
-                    continue
-                items = (resp.json().get("thread") or {}).get("items") or []
-                for it in items[:limit]:
-                    item_id = str(it.get("item_id") or "").strip()
-                    client_ctx = str(it.get("client_context") or "").strip()
-                    mtype, preview = _extract_item_preview(it)
-                    sender = str(it.get("user_id") or "")
-                    out.append({
-                        "id": item_id,
-                        "client_context": client_ctx,
-                        "source_thread_id": tid_str,
-                        "sender": sender,
-                        "is_me": bool(my_id) and sender == my_id,
-                        "type": mtype,
-                        "text": preview,
-                        "raw_text": str(it.get("text") or "").strip(),
-                        "time": _fmt(it.get("timestamp")),
-                        "forwardable": bool(item_id),
-                    })
-                return out
-            except Exception as exc:
-                last_err = str(exc)[:80]
-        if cl is None:
-            raise RuntimeError(last_err or "empty response")
-
-    msgs = cl.direct_messages(int(tid_str), amount=limit)
-    my_id = str(getattr(cl, "user_id", "") or "")
-    for m in msgs:
-        item_id = str(getattr(m, "id", "") or "").strip()
-        client_ctx = str(getattr(m, "client_context", "") or "").strip()
-        text = (getattr(m, "text", None) or "").strip()
-        mtype = str(getattr(m, "item_type", None) or "text")
-        sender = str(getattr(m, "user_id", "") or "")
-        is_me = bool(getattr(m, "is_sent_by_viewer", False)) or (bool(my_id) and sender == my_id)
-        out.append({
-            "id": item_id,
-            "client_context": client_ctx,
-            "source_thread_id": tid_str,
-            "sender": sender,
-            "is_me": is_me,
-            "type": mtype,
-            "text": text or f"[{mtype}]",
-            "raw_text": text,
-            "time": _fmt(getattr(m, "timestamp", None)),
-            "forwardable": bool(item_id),
-        })
-    return out
-
-
-def _open_forward_ws(session_id: str, ua: str):
-    """Open and connect an igrapiweb WebSocket (dgw/iris) with background listen thread."""
-    if not IGRAPIWEB_AVAILABLE or make_ig_web_socket is None:
-        raise RuntimeError("igrapiweb is not installed in this environment.")
-    sock = make_ig_web_socket(sessionid=session_id, user_agent=ua)
-    last_exc = None
-    connected = False
-    for mode in ("dgw", "iris"):
+    if not sid:
+        raise RuntimeError("Missing login / session ID.")
+    my_id = sid.replace("%3A", ":").split(":")[0]
+    headers = {
+        "User-Agent": ua or random.choice(WS_UA_POOL),
+        "X-IG-App-ID": "936619743392459",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": f"https://www.instagram.com/direct/t/{tid_str}/",
+    }
+    last_err = ""
+    for base in ("https://www.instagram.com", "https://i.instagram.com"):
         try:
-            sock.connect(dm_receive=mode)
-            connected = True
-            break
-        except Exception as exc:
-            last_exc = exc
-    if not connected:
-        try:
-            sock.disconnect()
-        except Exception:
-            pass
-        raise RuntimeError(f"WS connect failed: {last_exc}")
-    _apply_sock_timeout(sock, 8.0)
-    threading.Thread(target=sock.listen, daemon=True).start()
-    return sock
-
-
-def _ws_forward_item(
-    sock,
-    session_id: str,
-    ua: str,
-    target_tid: str,
-    source_tid: Optional[str],
-    item_id: Optional[str],
-    client_context: Optional[str],
-    text: str,
-) -> tuple[bool, str]:
-    """Forward an existing message item over the live WebSocket (native forward / reply-quote payload)."""
-    if item_id and sock is not None:
-        for fn_name in ("forward_message", "direct_forward", "forward_item"):
-            fn = getattr(sock, fn_name, None)
-            if callable(fn):
-                try:
-                    res = fn(target_tid, item_id, source_thread_id=source_tid)
-                    if isinstance(res, dict) and res.get("ok") is False:
-                        raise RuntimeError(str(res)[:80])
-                    return True, ""
-                except TypeError:
-                    res = fn(target_tid, item_id)
-                    if isinstance(res, dict) and res.get("ok") is False:
-                        raise RuntimeError(str(res)[:80])
-                    return True, ""
-                except Exception:
-                    pass
-
-        ws_payload = {
-            "text": text,
-            "replied_to_item_id": str(item_id),
-            "forwarded_from_item_id": str(item_id),
-        }
-        if client_context:
-            ws_payload["replied_to_client_context"] = str(client_context)
-        if source_tid:
-            ws_payload["source_thread_id"] = str(source_tid)
-
-        try:
-            res = sock.send_message(str(target_tid), ws_payload)
-            if isinstance(res, dict) and (res.get("ok") is True or "message_id" in str(res)):
-                return True, ""
-        except Exception:
-            pass
-
-        try:
-            fwd_data = {
-                "thread_ids": json.dumps([str(target_tid)]),
-                "item_id": str(item_id),
-                "action": "forward_item",
-            }
-            if source_tid:
-                fwd_data["source_thread_id"] = str(source_tid)
-            resp = requests.post(
-                "https://www.instagram.com/api/v1/direct_v2/threads/broadcast/forward/",
-                headers={
-                    "User-Agent": ua,
-                    "X-IG-App-ID": "936619743392459",
-                    "Referer": f"https://www.instagram.com/direct/t/{source_tid or target_tid}/",
-                },
-                cookies={"sessionid": session_id},
-                data=fwd_data,
-                timeout=10,
+            resp = requests.get(
+                f"{base}/api/v1/direct_v2/threads/{tid_str}/?limit={limit}",
+                headers=headers, cookies={"sessionid": sid}, timeout=12,
             )
-            if resp.status_code in (200, 201):
-                return True, ""
-        except Exception:
-            pass
+            if resp.status_code != 200:
+                last_err = f"HTTP {resp.status_code}"
+                continue
+            items = (resp.json().get("thread") or {}).get("items") or []
+            for it in items[:limit]:
+                text = str(it.get("text") or "").strip()
+                mtype = str(it.get("item_type") or "text")
+                sender = str(it.get("user_id") or "")
+                out.append({
+                    "id": str(it.get("item_id") or ""), "sender": sender,
+                    "is_me": bool(my_id) and sender == my_id, "type": mtype, "text": text,
+                    "time": _fmt(it.get("timestamp")),
+                    "forwardable": bool(text) and mtype == "text",
+                })
+            return out
+        except Exception as exc:
+            last_err = str(exc)[:80]
+    raise RuntimeError(last_err or "empty response")
 
-    if sock is not None and text:
-        res = sock.send_message(str(target_tid), {"text": text})
-        if isinstance(res, dict) and (res.get("ok") is True or "message_id" in str(res)):
-            return True, ""
-        return False, str(res)[:80]
 
-    return False, "No active WebSocket or forwardable item"
+def send_native_forward(sock, to_thread_id: str, text: str, from_thread_id: str, from_own: bool) -> None:
+    """Send `text` as a real Instagram *forward* (shows the 'Forwarded' label).
+
+    igrapiweb's text-send mutation carries `forwarded_from_thread_id` / `is_forwarded_from_own_message`
+    but its public API always leaves them empty, so we build the same mutation and fill them in.
+    """
+    from igrapiweb.graphql import build_text_send_variables, web_graphql_call
+
+    to_short = sock._short_thread_id(to_thread_id)
+    referer = f"https://www.instagram.com/direct/t/{to_thread_id}/"
+    variables = build_text_send_variables(to_short, text)
+    variables["forwarded_from_thread_id"] = str(sock._short_thread_id(from_thread_id))
+    variables["is_forwarded_from_own_message"] = bool(from_own)
+
+    last = None
+    for force_tokens in (False, True):          # second attempt re-scrapes the web tokens
+        last = web_graphql_call(
+            sock.cookies, "text_send", variables,
+            proxy=sock.proxy, referer=referer,
+            tokens=sock._gql_token_bundle(force=force_tokens),
+        )
+        if isinstance(last, dict) and last.get("data") and not last.get("errors"):
+            return
+    detail = ""
+    if isinstance(last, dict):
+        errs = last.get("errors")
+        detail = (str(errs[0].get("message")) if errs and isinstance(errs[0], dict) else str(last))[:70]
+    raise RuntimeError(f"Instagram rejected the forward ({detail or 'no data'})")
 
 
 def forward_loop(job_id: str):
@@ -3695,103 +3581,86 @@ def forward_loop(job_id: str):
         if not job:
             return
         cl = job.get("client")
-        session_id = clean_session_id(job.get("session_id") or "")
-        if not session_id and cl is not None:
-            session_id = clean_session_id(getattr(cl, "sessionid", "") or "")
+        session_id = job.get("session_id")
         ua = job.get("ua") or random.choice(WS_UA_POOL)
         thread_ids = list(job["thread_ids"])
-        source_thread_id = job.get("source_thread_id")
-        item_id = job.get("item_id")
-        client_context = job.get("client_context")
         text = job["text"]
+        speed_mode = job.get("speed_mode", "slow")
+        interval = job.get("interval_sec")
         max_count = job.get("max_count")
+        mode = job.get("mode", "copy")
+        source_thread_id = job.get("source_thread_id")
+        from_own = bool(job.get("from_own", False))
 
-    if not session_id:
-        set_forward_running(job_id, False)
-        log_forward(job_id, "Error: Session ID required for WebSocket forwarding")
-        return
+    fwd_sock = None
+    if mode == "forward":
+        try:
+            fsid = session_id or clean_session_id((getattr(cl, "sessionid", "") or "") if cl is not None else "")
+            if not fsid:
+                raise RuntimeError("no session ID available")
+            fwd_sock = make_ig_web_socket(sessionid=fsid, user_agent=ua)
+        except Exception as exc:
+            log_forward(job_id, f"Cannot start native forward: {str(exc)[:60]}")
+            set_forward_running(job_id, False)
+            return
+    verb = "Forwarded" if mode == "forward" else "Copied"
 
-    sock = None
+    def _delay() -> float:
+        if interval:
+            return max(FORWARD_MIN_CUSTOM_INTERVAL, interval * random.uniform(0.9, 1.15))
+        return next_delay(speed_mode)
+
     sent_total = 0
     finished_by_count = False
-    mode_tag = f"item:{item_id[:10]}..." if item_id else "text-ws"
-    log_forward(job_id, f"Connecting WS ({len(thread_ids)} GC(s), {mode_tag})...")
+    log_forward(job_id, f"Started {mode} ({len(thread_ids)} GC(s), {'custom ' + str(interval) + 's' if interval else speed_mode})")
 
-    try:
-        while is_forward_running(job_id) and not finished_by_count:
-            if sock is None:
+    while is_forward_running(job_id) and not finished_by_count:
+        for tid_str in thread_ids:
+            if not is_forward_running(job_id):
+                break
+            ok, last_err = False, ""
+            for attempt in range(1, MAX_RETRIES + 1):
+                if not is_forward_running(job_id):
+                    break
                 try:
-                    sock = _open_forward_ws(session_id, ua)
-                    log_forward(job_id, "WS connected (live)")
-                except Exception as exc:
-                    log_forward(job_id, f"WS connect err: {str(exc)[:55]} (retrying in 5s)")
-                    _forward_sleep(job_id, 5.0)
-                    continue
-
-            for tid_str in thread_ids:
-                if not is_forward_running(job_id):
-                    break
-
-                ok, last_err = False, ""
-                for attempt in range(1, MAX_RETRIES + 1):
-                    if not is_forward_running(job_id):
-                        break
-                    try:
-                        if sock is None:
-                            sock = _open_forward_ws(session_id, ua)
-                        ok, last_err = _ws_forward_item(
-                            sock=sock,
-                            session_id=session_id,
-                            ua=ua,
-                            target_tid=tid_str,
-                            source_tid=source_thread_id,
-                            item_id=item_id,
-                            client_context=client_context,
-                            text=text,
+                    if fwd_sock is not None:
+                        send_native_forward(fwd_sock, tid_str, text, source_thread_id, from_own)
+                    elif cl is not None:
+                        cl.direct_send(text, thread_ids=[int(tid_str)])
+                    elif session_id:
+                        s_ok, _, s_err = _send_and_rename_ws_gc(
+                            session_id=session_id, ua=ua, tid_str=tid_str, text_body=text, nc_title=None,
                         )
-                        if ok:
-                            break
-                        raise RuntimeError(last_err or "WS forward failed")
-                    except Exception as exc:
-                        last_err = str(exc)[:50]
-                        if sock is not None:
-                            try:
-                                sock.disconnect()
-                            except Exception:
-                                pass
-                            sock = None
-                        wait = min(3 * attempt, 20)
-                        log_forward(job_id, f"WS retry {attempt}/{MAX_RETRIES} ({last_err}) in {wait}s")
-                        _forward_sleep(job_id, wait)
-
-                if ok:
-                    sent_total += 1
-                    suffix = f"/{max_count}" if max_count else ""
-                    log_forward(job_id, f"WS Forwarded -> {tid_str} ({sent_total}{suffix})", sent_inc=1)
-                    if max_count and sent_total >= max_count:
-                        finished_by_count = True
-                        break
-                elif is_forward_running(job_id):
-                    log_forward(job_id, f"Skipped {tid_str}: {last_err}")
-
-                if not is_forward_running(job_id):
+                        if not s_ok:
+                            raise RuntimeError(s_err or "send failed")
+                    else:
+                        raise RuntimeError("No sender client or session")
+                    ok = True
                     break
+                except Exception as exc:
+                    last_err = str(exc)[:45]
+                    wait = min(30 * attempt, 120)
+                    log_forward(job_id, f"Retry {attempt}/{MAX_RETRIES} ({last_err}) in {wait}s")
+                    _forward_sleep(job_id, wait)
 
-                with tasks_lock:
-                    cur = forward_jobs.get(job_id) or {}
-                    d_min = max(FORWARD_MIN_DELAY, float(cur.get("delay_min", 2.0)))
-                    d_max = max(d_min, float(cur.get("delay_max", 5.0)))
-                d = random.uniform(d_min, d_max)
-                log_forward(job_id, f"Next in {d:.2f}s ({d_min:g}-{d_max:g}s)")
-                _forward_sleep(job_id, d)
-    finally:
-        if sock is not None:
-            try:
-                sock.disconnect()
-            except Exception:
-                pass
-        set_forward_running(job_id, False)
-        log_forward(job_id, f"Finished ({sent_total} sent)" if finished_by_count else "Stopped")
+            if ok:
+                sent_total += 1
+                suffix = f"/{max_count}" if max_count else ""
+                log_forward(job_id, f"{verb} to {tid_str} ({sent_total}{suffix})", sent_inc=1)
+                if max_count and sent_total >= max_count:
+                    finished_by_count = True
+                    break
+            elif is_forward_running(job_id):
+                log_forward(job_id, f"Skipped {tid_str}: {last_err}")
+
+            if not is_forward_running(job_id):
+                break
+            d = _delay()
+            log_forward(job_id, f"Next in {d:.1f}s")
+            _forward_sleep(job_id, d)
+
+    set_forward_running(job_id, False)
+    log_forward(job_id, f"Finished ({sent_total} sent)" if finished_by_count else "Stopped")
 
 
 class StartForwardReq(BaseModel):
@@ -3799,17 +3668,13 @@ class StartForwardReq(BaseModel):
     ws_uid: Optional[str] = None
     session_id: Optional[str] = None
     thread_ids: list[str]
-    source_thread_id: Optional[str] = None
-    item_id: Optional[str] = None
-    client_context: Optional[str] = None
-    text: Optional[str] = ""
-    delay_min: float = 2.0
-    delay_max: float = 5.0
+    text: str
+    speed_mode: Optional[str] = "slow"
+    interval_sec: Optional[float] = None
     max_count: Optional[int] = None
-
-
-class ForwardAdjustReq(BaseModel):
-    delta: float
+    mode: Optional[str] = "forward"            # "forward" = native Forwarded message, "copy" = plain re-send
+    source_thread_id: Optional[str] = None     # GC the selected message was read from
+    from_own: Optional[bool] = False           # was the selected message sent by this account
 
 
 class SessionLoginReq(BaseModel):
@@ -4064,11 +3929,11 @@ async def api_state(x_panel_token: Optional[str] = Header(default=None), token: 
                     "job_id": jid,
                     "label": j.get("label", ""),
                     "preview": j.get("preview", ""),
-                    "item_id": j.get("item_id"),
                     "thread_ids": [str(x) for x in j.get("thread_ids", [])],
-                    "delay_min": j.get("delay_min", 2.0),
-                    "delay_max": j.get("delay_max", 5.0),
+                    "speed_mode": j.get("speed_mode", "slow"),
+                    "interval_sec": j.get("interval_sec"),
                     "max_count": j.get("max_count"),
+                    "mode": j.get("mode", "copy"),
                     "running": bool(j.get("running", False)),
                     "msg_count": j.get("msg_count", 0),
                     "last_event": j.get("last_event", ""),
@@ -5368,21 +5233,31 @@ def api_forward_start(
     verify_auth(x_panel_token, token)
     tids = parse_thread_ids(body.thread_ids)
     text = (body.text or "").strip()
-    item_id = (body.item_id or "").strip() or None
-    client_context = (body.client_context or "").strip() or None
-    source_thread_id = (body.source_thread_id or "").strip() or None
-    d_min = float(body.delay_min)
-    d_max = float(body.delay_max)
+    speed = (body.speed_mode or "slow").strip().lower()
+    interval = body.interval_sec
     max_count = body.max_count
 
+    mode = (body.mode or "forward").strip().lower()
+    source_tid = None
+    if mode not in ("forward", "copy"):
+        raise HTTPException(status_code=400, detail="mode must be 'forward' or 'copy'.")
+    if mode == "forward":
+        if not IGRAPIWEB_AVAILABLE or make_ig_web_socket is None:
+            raise HTTPException(status_code=400, detail="Native forward needs igrapiweb installed. Use Copy mode or pip install igrapiweb.")
+        src = parse_thread_ids([body.source_thread_id or ""])
+        if not src:
+            raise HTTPException(status_code=400, detail="Pick the message from the loaded list so the forward knows which GC it came from (or use Copy mode).")
+        source_tid = src[0]
+    if speed not in ("slow", "fast"):
+        raise HTTPException(status_code=400, detail="speed_mode must be 'slow' or 'fast'.")
     if not tids:
         raise HTTPException(status_code=400, detail="Select or enter at least 1 valid numeric GC thread ID.")
-    if not item_id and not text:
-        raise HTTPException(status_code=400, detail="Select a message from the thread or enter text to forward.")
+    if not text:
+        raise HTTPException(status_code=400, detail="Select a message (or type the text) to forward.")
     if len(text) > FORWARD_MAX_TEXT_LEN:
         raise HTTPException(status_code=400, detail=f"Message is too long (max {FORWARD_MAX_TEXT_LEN} characters).")
-    if d_min < FORWARD_MIN_DELAY or d_max < d_min or d_max > 3600:
-        raise HTTPException(status_code=400, detail=f"Speed delays must satisfy {FORWARD_MIN_DELAY:g} <= min <= max <= 3600s.")
+    if interval is not None and not (FORWARD_MIN_CUSTOM_INTERVAL <= interval <= 3600):
+        raise HTTPException(status_code=400, detail=f"Custom interval must be {FORWARD_MIN_CUSTOM_INTERVAL:g}-3600 seconds.")
     if max_count is not None and not (1 <= max_count <= 10000):
         raise HTTPException(status_code=400, detail="Count must be between 1 and 10000.")
 
@@ -5391,13 +5266,7 @@ def api_forward_start(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    if not sid and cl is not None:
-        sid = clean_session_id(getattr(cl, "sessionid", "") or "")
-    if not sid:
-        raise HTTPException(status_code=400, detail="WebSocket forwarding requires a valid Session ID or WS session.")
-
     job_id = f"F{uuid.uuid4().hex[:6].upper()}"
-    preview_label = (text or f"[Item {item_id}]")[:60]
     with tasks_lock:
         forward_jobs[job_id] = {
             "job_id": job_id,
@@ -5406,49 +5275,23 @@ def api_forward_start(
             "ua": ua,
             "label": label,
             "thread_ids": tids,
-            "source_thread_id": source_thread_id or tids[0],
-            "item_id": item_id,
-            "client_context": client_context,
             "text": text,
-            "preview": preview_label,
-            "delay_min": round(d_min, 2),
-            "delay_max": round(d_max, 2),
+            "preview": text[:60],
+            "speed_mode": speed,
+            "interval_sec": interval,
             "max_count": max_count,
+            "mode": mode,
+            "source_thread_id": source_tid,
+            "from_own": bool(body.from_own),
             "running": True,
             "msg_count": 0,
-            "last_event": f"Queued WS forward ({len(tids)} GC(s), {d_min:g}-{d_max:g}s)",
+            "last_event": f"Queued ({len(tids)} GC(s))",
             "last_update": datetime.now().strftime("%H:%M:%S"),
         }
 
     threading.Thread(target=forward_loop, args=(job_id,), daemon=True).start()
-    return {
-        "ok": True,
-        "job_id": job_id,
-        "thread_ids": tids,
-        "item_id": item_id,
-        "delay_min": d_min,
-        "delay_max": d_max,
-        "max_count": max_count,
-    }
-
-
-@app.post("/api/forward/{job_id}/adjust")
-def api_forward_adjust(
-    job_id: str,
-    body: ForwardAdjustReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    with tasks_lock:
-        job = forward_jobs.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Forward job not found.")
-        nm = max(FORWARD_MIN_DELAY, float(job.get("delay_min", 2.0)) + float(body.delta))
-        nx = max(nm, float(job.get("delay_max", 5.0)) + float(body.delta))
-        job["delay_min"] = round(nm, 2)
-        job["delay_max"] = round(nx, 2)
-    return {"ok": True, "job_id": job_id, "delay_min": nm, "delay_max": nx}
+    return {"ok": True, "job_id": job_id, "thread_ids": tids, "speed_mode": speed, "mode": mode,
+            "interval_sec": interval, "max_count": max_count}
 
 
 @app.post("/api/forward/{job_id}/stop")
@@ -5802,15 +5645,15 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <h2>3b. WebSocket Message Forwarder (igrapiweb)</h2>
-      <div class="muted">Loads messages from the source GC (with native <code>item_id</code>) and forwards them over a persistent <strong>igrapiweb WebSocket</strong> with configurable Min / Max speed control.</div>
+      <h2>3b. Forward Selected Message (Repeat in GC)</h2>
+      <div class="muted">Pick a message from the GC and it is forwarded again and again. <strong>Forward</strong> sends it as a real Instagram forward (shows the "Forwarded" label); <strong>Copy</strong> just re-sends the plain text. Text messages only. Fast and slow use the same timing as the other senders.</div>
 
       <div class="grid-2" style="margin-top:8px;">
         <div>
           <label>WS Session / Login</label>
           <select id="fwdLoginSelect"></select>
 
-          <label>Target GC Thread ID(s) (blank = Selected Thread IDs from section 2). Messages load from the first ID.</label>
+          <label>GC Thread ID(s) (blank = Selected Thread IDs from section 2). Messages are loaded from the first one.</label>
           <input id="fwdThreadIds" placeholder="Paste GC thread ID(s), or use Fetch GCs / Copy Selected" />
           <div class="row">
             <button class="secondary" onclick="fwdCopySelected()">Copy Selected GCs</button>
@@ -5821,28 +5664,36 @@ HTML_PAGE = """<!DOCTYPE html>
           <div id="fwdMessagesBox" class="picker-box"></div>
         </div>
         <div>
-          <label>Selected Message (auto-binds native item_id for WebSocket forwarding)</label>
-          <div class="muted" id="fwdSelectedItemBadge" style="margin-bottom:4px;">Mode: Text fallback (select a message on the left to bind native item_id)</div>
-          <textarea id="fwdText" rows="4" oninput="clearForwardItemBinding()" placeholder="Click a message on the left to forward it natively via WebSocket"></textarea>
+          <label>Send as</label>
+          <select id="fwdMode">
+            <option value="forward" selected>Forward (native "Forwarded" message)</option>
+            <option value="copy">Copy (plain text re-send)</option>
+          </select>
+
+          <label>Message to repeat (click a message on the left; Forward mode needs a picked message, Copy mode lets you edit it)</label>
+          <textarea id="fwdText" rows="4" placeholder="Selected message text appears here"></textarea>
 
           <div class="two-col-inline">
             <div>
-              <label>Min Delay (sec, min 0.05s)</label>
-              <input id="fwdDelayMin" type="number" step="0.05" min="0.05" max="3600" value="2.0" />
+              <label>Speed</label>
+              <select id="fwdSpeed">
+                <option value="fast">Fast (8–10s)</option>
+                <option value="slow" selected>Slow (50–60s)</option>
+              </select>
             </div>
             <div>
-              <label>Max Delay (sec)</label>
-              <input id="fwdDelayMax" type="number" step="0.05" min="0.05" max="3600" value="5.0" />
+              <label>Custom interval, seconds (optional, min 5, overrides speed)</label>
+              <input id="fwdInterval" type="number" min="5" max="3600" placeholder="e.g. 20" />
             </div>
           </div>
 
-          <label>Stop after this many forwards (optional)</label>
-          <input id="fwdCount" type="number" min="1" max="10000" placeholder="blank = keep forwarding until stopped" />
+          <label>Stop after this many sends (optional)</label>
+          <input id="fwdCount" type="number" min="1" max="10000" placeholder="blank = keep going until stopped" />
         </div>
       </div>
 
       <div class="row">
-        <button onclick="startForward()">Start WS Forward Loop</button>
+        <button onclick="startForward()">Start Forward Loop</button>
       </div>
 
       <div id="fwdJobsList" class="muted" style="margin-top:10px;">No forward jobs yet.</div>
@@ -6654,19 +6505,13 @@ HTML_PAGE = """<!DOCTYPE html>
             <div class="list-item">
               <div>
                 <div><strong>${escapeHtml(j.job_id)}</strong> · ${escapeHtml(j.label)} · <strong>${escapeHtml(j.preview)}</strong>
-                  <span class="badge ${j.running ? "on" : "off"}">${j.running ? "WS LIVE" : "STOPPED"}</span>
-                  <span class="badge speed-badge">${escapeHtml(String(j.delay_min))}-${escapeHtml(String(j.delay_max))}s</span>
-                  ${j.item_id ? `<span class="badge nc-badge">NATIVE FWD</span>` : ""}
+                  <span class="badge ${j.running ? "on" : "off"}">${j.running ? "RUNNING" : "STOPPED"}</span>
+                  <span class="badge speed-badge">${j.interval_sec ? escapeHtml(String(j.interval_sec)) + "S" : escapeHtml((j.speed_mode || "slow").toUpperCase())}</span>
+                  <span class="badge">${j.mode === "forward" ? "FORWARD" : "COPY"}</span>
                 </div>
-                <div class="muted">GCs: ${(j.thread_ids || []).length} · Forwarded: ${j.msg_count}${j.max_count ? " / " + j.max_count : ""} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
+                <div class="muted">GCs: ${(j.thread_ids || []).length} · Sent: ${j.msg_count}${j.max_count ? " / " + j.max_count : ""} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
               </div>
-              <div class="row" style="margin:0;">
-                ${j.running ? `
-                  <button class="secondary" onclick="adjustForwardSpeed('${escapeHtml(j.job_id)}', -0.5)">-0.5s</button>
-                  <button class="secondary" onclick="adjustForwardSpeed('${escapeHtml(j.job_id)}', 0.5)">+0.5s</button>
-                  <button class="danger" onclick="stopForward('${escapeHtml(j.job_id)}')">Stop</button>
-                ` : ""}
-              </div>
+              ${j.running ? `<button class="danger" onclick="stopForward('${escapeHtml(j.job_id)}')">Stop</button>` : ""}
             </div>
           `).join("");
         }
@@ -6935,7 +6780,8 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     let fwdLoadedMessages = [];
-    let fwdSelectedMeta = null;
+    let fwdLoadedThread = "";
+    let fwdSelected = null;
 
     function fwdThreadList() {
       const raw = document.getElementById("fwdThreadIds").value.trim();
@@ -6947,12 +6793,6 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!tids.length) return showToast("Select or enter GC thread IDs first", true);
       document.getElementById("fwdThreadIds").value = tids.join(", ");
       showToast(`Copied ${tids.length} GC ID(s)`);
-    }
-
-    function clearForwardItemBinding() {
-      fwdSelectedMeta = null;
-      const badge = document.getElementById("fwdSelectedItemBadge");
-      if (badge) badge.textContent = "Mode: Manual text over WebSocket (click a message on the left for native item forward)";
     }
 
     async function loadForwardMessages() {
@@ -6969,6 +6809,8 @@ HTML_PAGE = """<!DOCTYPE html>
         status.textContent = "Loading...";
         const { data } = await api(`/api/forward/messages?${params.toString()}`, "GET", null, 60000);
         fwdLoadedMessages = data.messages || [];
+        fwdLoadedThread = data.thread_id || tids[0];
+        fwdSelected = null;
         renderForwardMessages();
         status.textContent = `${fwdLoadedMessages.length} message(s) loaded`;
       } catch (e) {
@@ -6992,26 +6834,10 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function selectForwardMessage(i) {
       const m = fwdLoadedMessages[i];
-      if (!m || !m.id) return;
-      fwdSelectedMeta = {
-        item_id: m.id,
-        client_context: m.client_context || null,
-        source_thread_id: m.source_thread_id || null,
-      };
-      document.getElementById("fwdText").value = m.raw_text || m.text || "";
-      const badge = document.getElementById("fwdSelectedItemBadge");
-      if (badge) {
-        badge.textContent = `Mode: Native WS Forward · item_id=${m.id} (${m.type || "text"})`;
-      }
-      showToast("Selected message for native WS forwarding");
-    }
-
-    async function adjustForwardSpeed(jobId, delta) {
-      try {
-        const { data } = await api(`/api/forward/${encodeURIComponent(jobId)}/adjust`, "POST", { delta });
-        showToast(`Forward ${jobId} speed: ${data.delay_min}s – ${data.delay_max}s`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
+      if (!m || !m.text) return;
+      document.getElementById("fwdText").value = m.text;
+      fwdSelected = { text: m.text, from_own: !!m.is_me, thread: fwdLoadedThread };
+      showToast("Message selected");
     }
 
     async function startForward() {
@@ -7019,29 +6845,28 @@ HTML_PAGE = """<!DOCTYPE html>
         const parsed = parseSelectedLogin(document.getElementById("fwdLoginSelect").value);
         const thread_ids = fwdThreadList();
         const text = document.getElementById("fwdText").value.trim();
-        const delay_min = parseFloat(document.getElementById("fwdDelayMin").value);
-        const delay_max = parseFloat(document.getElementById("fwdDelayMax").value);
         if (!thread_ids.length) return showToast("Pick or enter at least 1 GC thread ID", true);
-        if (!fwdSelectedMeta && !text) return showToast("Select a message or enter text to forward", true);
-        if (!Number.isFinite(delay_min) || delay_min < 0.05 || !Number.isFinite(delay_max) || delay_max < delay_min) {
-          return showToast("Enter valid Min / Max delay seconds (min >= 0.05, max >= min)", true);
+        if (!text) return showToast("Select a message (or type the text) to forward", true);
+        const mode = document.getElementById("fwdMode").value;
+        if (mode === "forward") {
+          if (!fwdSelected) return showToast("Forward mode: click a message in the loaded list first (or switch to Copy)", true);
+          if (fwdSelected.text !== text) return showToast("You edited the text. A forward sends the original, so reselect the message or switch to Copy", true);
         }
+        const intervalRaw = document.getElementById("fwdInterval").value.trim();
         const countRaw = document.getElementById("fwdCount").value.trim();
-        const sidOverride = (document.getElementById("globalSessionId")?.value || "").trim();
         const { data } = await api("/api/forward/start", "POST", {
           username: parsed.username,
           ws_uid: parsed.ws_uid,
-          session_id: (!parsed.ws_uid && !parsed.username && sidOverride) ? sidOverride : null,
           thread_ids,
-          source_thread_id: fwdSelectedMeta ? fwdSelectedMeta.source_thread_id : thread_ids[0],
-          item_id: fwdSelectedMeta ? fwdSelectedMeta.item_id : null,
-          client_context: fwdSelectedMeta ? fwdSelectedMeta.client_context : null,
           text,
-          delay_min,
-          delay_max,
+          speed_mode: document.getElementById("fwdSpeed").value,
+          interval_sec: intervalRaw ? Number(intervalRaw) : null,
           max_count: countRaw ? parseInt(countRaw, 10) : null,
+          mode,
+          source_thread_id: mode === "forward" ? fwdSelected.thread : null,
+          from_own: mode === "forward" ? fwdSelected.from_own : false,
         });
-        showToast(`Started WS forward ${data.job_id} (${delay_min}-${delay_max}s)`);
+        showToast(`Started ${mode} ${data.job_id}`);
         refreshState();
       } catch (e) { showToast(e.message, true); }
     }
