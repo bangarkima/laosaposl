@@ -3443,7 +3443,7 @@ def multi_gc_loop(job_id: str):
 # igrapiweb / instagrapi expose no native "forward" call, so this re-sends a COPY of the selected
 # text message on a timer (text messages only).
 
-FORWARD_MIN_CUSTOM_INTERVAL = 5.0     # seconds (custom interval floor)
+FORWARD_MIN_CUSTOM_INTERVAL = 0.1     # seconds (custom interval floor)
 FORWARD_MAX_TEXT_LEN = 1000
 
 
@@ -3458,7 +3458,7 @@ def set_forward_running(job_id: str, running: bool):
             forward_jobs[job_id]["running"] = running
 
 
-def log_forward(job_id: str, msg: str, sent_inc: int = 0):
+def log_forward(job_id: str, msg: str, sent_inc: int = 0, to_panel: bool = True):
     global GLOBAL_MESSAGES_SENT
     with tasks_lock:
         job = forward_jobs.get(job_id)
@@ -3469,7 +3469,8 @@ def log_forward(job_id: str, msg: str, sent_inc: int = 0):
             GLOBAL_MESSAGES_SENT += sent_inc
         job["last_event"] = msg
         job["last_update"] = datetime.now().strftime("%H:%M:%S")
-    append_panel_log(f"FWD {job_id}", msg)
+    if to_panel:
+        append_panel_log(f"FWD {job_id}", msg)
 
 
 def _forward_sleep(job_id: str, seconds: float):
@@ -3605,6 +3606,8 @@ def forward_loop(job_id: str):
             return
     verb = "Forwarded" if mode == "forward" else "Copied"
 
+    chatty = not (interval and interval < 1.0)      # sub-second gaps: keep the panel log quiet
+
     def _delay() -> float:
         if interval:
             return max(FORWARD_MIN_CUSTOM_INTERVAL, interval * random.uniform(0.9, 1.15))
@@ -3646,7 +3649,7 @@ def forward_loop(job_id: str):
             if ok:
                 sent_total += 1
                 suffix = f"/{max_count}" if max_count else ""
-                log_forward(job_id, f"{verb} to {tid_str} ({sent_total}{suffix})", sent_inc=1)
+                log_forward(job_id, f"{verb} to {tid_str} ({sent_total}{suffix})", sent_inc=1, to_panel=chatty)
                 if max_count and sent_total >= max_count:
                     finished_by_count = True
                     break
@@ -3656,7 +3659,8 @@ def forward_loop(job_id: str):
             if not is_forward_running(job_id):
                 break
             d = _delay()
-            log_forward(job_id, f"Next in {d:.1f}s")
+            if chatty:
+                log_forward(job_id, f"Next in {d:.1f}s")
             _forward_sleep(job_id, d)
 
     set_forward_running(job_id, False)
@@ -5682,8 +5686,8 @@ HTML_PAGE = """<!DOCTYPE html>
               </select>
             </div>
             <div>
-              <label>Custom interval, seconds (optional, min 5, overrides speed)</label>
-              <input id="fwdInterval" type="number" min="5" max="3600" placeholder="e.g. 20" />
+              <label>Custom interval, seconds (optional, min 0.1, overrides speed)</label>
+              <input id="fwdInterval" type="number" min="0.1" max="3600" step="0.1" placeholder="e.g. 0.1 or 20" />
             </div>
           </div>
 
