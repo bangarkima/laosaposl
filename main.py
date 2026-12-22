@@ -1452,9 +1452,11 @@ class WsSessionWorker:
                 d_max = max(d_min, float(self.data.get("delay_max", 0.2)))
                 interval = random.uniform(d_min, d_max)
 
-                with self._pool_lock:
-                    live = sum(1 for s in self.sockets if s is not None)
-                max_inflight = max(4, min(8, live * 2)) if live > 0 else 1
+                # Sends go out ONE AT A TIME, never overlapping, so the delay above is the real gap
+                # between messages Instagram sees - not just the gap between dispatch ticks while up
+                # to 8 sends land in an overlapping burst. That overlap, not the configured delay, is
+                # what made "slower delay" not actually slow down what Instagram sees hit the account.
+                max_inflight = 1
 
                 now = time.monotonic()
                 max_debt = max(1.5, interval * 20)
@@ -2068,9 +2070,9 @@ class StickerSessionWorker:
                 d_max = max(d_min, float(self.data.get("delay_max", 4.0)))
                 interval = random.uniform(d_min, d_max)
 
-                with self._pool_lock:
-                    live = sum(1 for s in self.sockets if s is not None)
-                max_inflight = max(2, min(4, live * 2)) if live > 0 else 1
+                # Sends go out ONE AT A TIME, never overlapping - see the note in WsSessionWorker's
+                # _msg_loop above for why this matters even when the configured delay is already slow.
+                max_inflight = 1
 
                 now = time.monotonic()
                 max_debt = max(1.5, interval * 20)
@@ -3097,33 +3099,53 @@ def next_delay(speed_mode: str) -> float:
     return random.uniform(50.0, 60.0)
 
 
-def _rename_thread_by_session(session_id: str, ua: str, tid_str: str, nc_title: str) -> tuple[bool, str]:
-    """Renames a single thread using WS socket (with REST fallback)."""
+def _open_ws_sock(session_id: str, ua: str, timeout: float = 8.0):
+    """Open ONE connected igrapiweb socket. Raises on failure. The caller owns it: reuse it for every
+    send/rename in a job and disconnect it once, when the job itself stops - not per message."""
+    sock = make_ig_web_socket(sessionid=session_id, user_agent=ua)
+    last_exc = None
+    for mode in ("dgw", "iris"):
+        try:
+            sock.connect(dm_receive=mode)
+            _apply_sock_timeout(sock, timeout)
+            return sock
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc or RuntimeError("could not connect")
+
+
+def _close_ws_sock(sock):
+    if sock is not None:
+        try:
+            sock.disconnect()
+        except Exception:
+            pass
+
+
+def _rename_thread_by_session(session_id: str, ua: str, tid_str: str, nc_title: str, sock=None,
+                               allow_own_socket: bool = True) -> tuple[bool, str]:
+    """Renames a single thread. Pass an already-connected `sock` (from _open_ws_sock) to reuse it instead
+    of opening a brand-new WebSocket connection for this one rename - repeatedly opening and closing
+    connections for every message is itself an automation signal that can earn warnings or a logout.
+    A caller managing its own persistent connection passes sock=None with allow_own_socket=False while
+    that connection is temporarily down, so this falls straight to the REST fallback instead of opening
+    a one-off socket of its own (see _send_and_rename_ws_gc for the same pattern)."""
     if not nc_title:
         return True, ""
     err_msg = ""
+    owns_sock = sock is None
 
-    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None:
-        sock = None
+    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None and (sock is not None or allow_own_socket):
         try:
-            sock = make_ig_web_socket(sessionid=session_id, user_agent=ua)
-            for mode in ("dgw", "iris"):
-                try:
-                    sock.connect(dm_receive=mode)
-                    break
-                except Exception:
-                    continue
-            _apply_sock_timeout(sock, 8.0)
+            if sock is None:
+                sock = _open_ws_sock(session_id, ua)
             sock.rename_group(str(tid_str), nc_title[:75])
             return True, ""
         except Exception as exc:
             err_msg = str(exc)[:60]
         finally:
-            if sock is not None:
-                try:
-                    sock.disconnect()
-                except Exception:
-                    pass
+            if owns_sock:
+                _close_ws_sock(sock)
 
     try:
         resp = requests.post(
@@ -3153,6 +3175,7 @@ def _do_nc_after_send(
     ua: str,
     tid_str: str,
     nc_title: str,
+    sock=None,
 ):
     if not nc_title or not is_task_running(task_id):
         return
@@ -3163,7 +3186,7 @@ def _do_nc_after_send(
         except Exception as exc:
             log_task(task_id, f"NC err {tid_str}: {str(exc)[:40]}")
     elif session_id:
-        ok, err = _rename_thread_by_session(session_id, ua, tid_str, nc_title)
+        ok, err = _rename_thread_by_session(session_id, ua, tid_str, nc_title, sock=sock)
         if ok:
             log_task(task_id, f"NC updated {tid_str} -> {nc_title[:28]}")
         else:
@@ -3190,65 +3213,94 @@ def worker_loop(task_id: str):
     nc_title = format_nc_title(raw_nc) if (use_nc and raw_nc) else ""
     round_num = 0
 
-    while is_task_running(task_id):
+    # ONE WebSocket connection reused for the whole task (session-ID accounts only); see multi_gc_loop
+    # for why repeatedly opening/closing a connection for every message is worth avoiding.
+    task_sock, last_connect_try = None, 0.0
+
+    def _ensure_sock():
+        nonlocal task_sock, last_connect_try
+        if task_sock is not None or cl is not None or not session_id:
+            return
+        if time.time() - last_connect_try < WS_MIN_RECONNECT_GAP:
+            return
+        last_connect_try = time.time()
         try:
-            round_num += 1
-            nc_label = "NC:ON" if use_nc else "NC:OFF"
-            log_task(task_id, f"Round {round_num} started ({speed_mode}, {nc_label})")
-            for tid_str in thread_ids:
-                if not is_task_running(task_id):
-                    break
+            task_sock = _open_ws_sock(session_id, ua)
+            log_task(task_id, "Connected (1 persistent session for this task)")
+        except Exception as exc:
+            log_task(task_id, f"Connect failed: {str(exc)[:60]} (using REST for now)")
 
-                payload = build_expanded_message(single_line_tpl, target_name)
+    _ensure_sock()
 
-                sent = False
-                for attempt in range(1, MAX_RETRIES + 1):
+    try:
+        while is_task_running(task_id):
+            try:
+                round_num += 1
+                nc_label = "NC:ON" if use_nc else "NC:OFF"
+                log_task(task_id, f"Round {round_num} started ({speed_mode}, {nc_label})")
+                for tid_str in thread_ids:
                     if not is_task_running(task_id):
                         break
-                    try:
-                        if cl is not None:
-                            cl.direct_send(payload, thread_ids=[int(tid_str)])
-                            sent = True
-                        elif session_id:
-                            s_ok, _, s_err = _send_and_rename_ws_gc(
-                                session_id=session_id,
-                                ua=ua,
-                                tid_str=tid_str,
-                                text_body=payload,
-                                nc_title=None,
-                            )
-                            if not s_ok:
-                                raise RuntimeError(s_err or "send failed")
-                            sent = True
-                        else:
-                            raise RuntimeError("No sender client or session")
 
-                        with tasks_lock:
-                            GLOBAL_MESSAGES_SENT += 1
-                            if task_id in active_tasks:
-                                active_tasks[task_id]["msg_count"] += 1
-                        log_task(task_id, f"Sent to {tid_str}")
-                        break
-                    except Exception as exc:
-                        wait = 30 * attempt
-                        log_task(task_id, f"Retry {attempt}/{MAX_RETRIES} ({str(exc)[:35]}) in {wait}s")
-                        time.sleep(wait)
+                    payload = build_expanded_message(single_line_tpl, target_name)
 
-                if sent and use_nc and nc_title and is_task_running(task_id):
-                    _do_nc_after_send(task_id, cl, session_id, ua, tid_str, nc_title)
-                elif not sent and is_task_running(task_id):
-                    log_task(task_id, f"Skipped thread {tid_str} after retries")
+                    sent = False
+                    for attempt in range(1, MAX_RETRIES + 1):
+                        if not is_task_running(task_id):
+                            break
+                        try:
+                            if cl is not None:
+                                cl.direct_send(payload, thread_ids=[int(tid_str)])
+                                sent = True
+                            elif session_id:
+                                _ensure_sock()
+                                s_ok, _, s_err = _send_and_rename_ws_gc(
+                                    session_id=session_id,
+                                    ua=ua,
+                                    tid_str=tid_str,
+                                    text_body=payload,
+                                    nc_title=None,
+                                    sock=task_sock,
+                                    allow_own_socket=False,
+                                )
+                                if not s_ok:
+                                    if task_sock is not None:
+                                        _close_ws_sock(task_sock)
+                                        task_sock = None
+                                    raise RuntimeError(s_err or "send failed")
+                                sent = True
+                            else:
+                                raise RuntimeError("No sender client or session")
 
-                delay = next_delay(speed_mode)
-                log_task(task_id, f"Cooldown {delay:.1f}s ({speed_mode})")
-                slept = 0.0
-                while slept < delay and is_task_running(task_id):
-                    step = min(1.0, delay - slept)
-                    time.sleep(step)
-                    slept += step
-        except Exception as exc:
-            log_task(task_id, f"Loop error: {str(exc)[:40]} (resting 60s)")
-            time.sleep(60)
+                            with tasks_lock:
+                                GLOBAL_MESSAGES_SENT += 1
+                                if task_id in active_tasks:
+                                    active_tasks[task_id]["msg_count"] += 1
+                            log_task(task_id, f"Sent to {tid_str}")
+                            break
+                        except Exception as exc:
+                            wait = 30 * attempt
+                            log_task(task_id, f"Retry {attempt}/{MAX_RETRIES} ({str(exc)[:35]}) in {wait}s")
+                            time.sleep(wait)
+
+                    if sent and use_nc and nc_title and is_task_running(task_id):
+                        _ensure_sock()
+                        _do_nc_after_send(task_id, cl, session_id, ua, tid_str, nc_title, sock=task_sock)
+                    elif not sent and is_task_running(task_id):
+                        log_task(task_id, f"Skipped thread {tid_str} after retries")
+
+                    delay = next_delay(speed_mode)
+                    log_task(task_id, f"Cooldown {delay:.1f}s ({speed_mode})")
+                    slept = 0.0
+                    while slept < delay and is_task_running(task_id):
+                        step = min(1.0, delay - slept)
+                        time.sleep(step)
+                        slept += step
+            except Exception as exc:
+                log_task(task_id, f"Loop error: {str(exc)[:40]} (resting 60s)")
+                time.sleep(60)
+    finally:
+        _close_ws_sock(task_sock)
 
     log_task(task_id, "Stopped")
 
@@ -3280,23 +3332,29 @@ def log_multi_gc(job_id: str, msg: str, sent_inc: int = 0, rename_inc: int = 0):
     append_panel_log(f"MGC {job_id}", msg)
 
 
-def _send_and_rename_ws_gc(session_id: str, ua: str, tid_str: str, text_body: str, nc_title: Optional[str]) -> tuple[bool, bool, str]:
-    """Sends text and optionally renames GC using WS socket (with REST fallback for send & rename)."""
+def _send_and_rename_ws_gc(session_id: str, ua: str, tid_str: str, text_body: str, nc_title: Optional[str],
+                            sock=None, allow_own_socket: bool = True) -> tuple[bool, bool, str]:
+    """Sends text and optionally renames GC over WS, with a REST fallback for both.
+
+    Pass an already-connected `sock` (from _open_ws_sock) so a caller that is sending many messages -
+    a Multi-GC or single-task loop - reuses ONE connection instead of opening and closing a brand-new
+    WebSocket for every message and every rename. Repeated connect/disconnect churn like that is itself
+    an automation signal Instagram can flag, independent of how long the delay between messages is.
+
+    When such a caller's persistent connection is temporarily down, it passes sock=None WITH
+    allow_own_socket=False, so this function uses the REST fallback below rather than quietly opening
+    (and closing) its own one-off WebSocket, which would reintroduce the exact churn being avoided.
+    A one-off caller that has no persistent connection to manage leaves allow_own_socket at its default.
+    """
     sent_ok = False
     renamed_ok = False
     err_msg = ""
+    owns_sock = sock is None
 
-    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None:
-        sock = None
+    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None and (sock is not None or allow_own_socket):
         try:
-            sock = make_ig_web_socket(sessionid=session_id, user_agent=ua)
-            for mode in ("dgw", "iris"):
-                try:
-                    sock.connect(dm_receive=mode)
-                    break
-                except Exception:
-                    continue
-            _apply_sock_timeout(sock, 8.0)
+            if sock is None:
+                sock = _open_ws_sock(session_id, ua)
             res = sock.send_message(str(tid_str), {"text": text_body})
             if isinstance(res, dict) and (res.get("ok") is True or "message_id" in str(res)):
                 sent_ok = True
@@ -3311,11 +3369,8 @@ def _send_and_rename_ws_gc(session_id: str, ua: str, tid_str: str, text_body: st
                     renamed_ok = True
                 except Exception as exc:
                     err_msg = f"{err_msg}; nc:{str(exc)[:50]}".strip("; ")
-            if sock is not None:
-                try:
-                    sock.disconnect()
-                except Exception:
-                    pass
+            if owns_sock:
+                _close_ws_sock(sock)
 
     if not sent_ok:
         try:
@@ -3339,7 +3394,11 @@ def _send_and_rename_ws_gc(session_id: str, ua: str, tid_str: str, text_body: st
             err_msg = str(exc)[:80]
 
     if nc_title and not renamed_ok:
-        r_ok, r_err = _rename_thread_by_session(session_id, ua, tid_str, nc_title)
+        r_ok, r_err = _rename_thread_by_session(
+            session_id, ua, tid_str, nc_title,
+            sock=sock if not owns_sock else None,
+            allow_own_socket=allow_own_socket,
+        )
         if r_ok:
             renamed_ok = True
             err_msg = ""
@@ -3369,70 +3428,101 @@ def multi_gc_loop(job_id: str):
     title_tpl = get_active_group_title_template()
     round_num = 0
 
-    while is_multi_gc_running(job_id):
-        round_num += 1
-        log_multi_gc(job_id, f"Round {round_num} ({speed_mode}, {'with NC' if use_nc else 'without NC'})")
+    # ONE WebSocket connection for the whole job (session-ID accounts only; a saved `cl` account already
+    # reuses a single HTTP session and never touches this). Opening and closing a new connection for every
+    # message is itself an automation signal, so this job reconnects only when the connection actually
+    # breaks, and not more than once every MIN_RECONNECT_GAP seconds.
+    mgc_sock, last_connect_try = None, 0.0
 
-        for tid_str in thread_ids:
-            if not is_multi_gc_running(job_id):
-                break
+    def _ensure_sock():
+        nonlocal mgc_sock, last_connect_try
+        if mgc_sock is not None or cl is not None or not session_id:
+            return
+        if time.time() - last_connect_try < WS_MIN_RECONNECT_GAP:
+            return
+        last_connect_try = time.time()
+        try:
+            mgc_sock = _open_ws_sock(session_id, ua)
+            log_multi_gc(job_id, "Connected (1 persistent session for this job)")
+        except Exception as exc:
+            log_multi_gc(job_id, f"Connect failed: {str(exc)[:60]} (using REST for this round)")
 
-            if custom_text:
-                emoji = random.choice(WS_EMOJI_POOL)
-                payload = f"{custom_text} <{emoji}>{WS_FOOTER}"
-            else:
-                payload = build_expanded_message(single_line_tpl, target_name)
+    _ensure_sock()
 
-            nc_title = None
-            if use_nc:
-                base_nc = nc_text if nc_text else title_tpl
-                raw_nc = base_nc.replace("{TARGET}", target_name).strip() or target_name.strip() or "GC"
-                nc_title = format_nc_title(raw_nc)
+    try:
+        while is_multi_gc_running(job_id):
+            round_num += 1
+            log_multi_gc(job_id, f"Round {round_num} ({speed_mode}, {'with NC' if use_nc else 'without NC'})")
 
-            sent_ok = False
-            renamed_ok = False
-            last_err = ""
+            for tid_str in thread_ids:
+                if not is_multi_gc_running(job_id):
+                    break
 
-            if cl is not None:
-                try:
-                    cl.direct_send(payload, thread_ids=[int(tid_str)])
-                    sent_ok = True
-                except Exception as exc:
-                    last_err = str(exc)[:60]
+                if custom_text:
+                    emoji = random.choice(WS_EMOJI_POOL)
+                    payload = f"{custom_text} <{emoji}>{WS_FOOTER}"
+                else:
+                    payload = build_expanded_message(single_line_tpl, target_name)
 
-                if use_nc and nc_title:
-                    try:
-                        cl.direct_thread_update_title(int(tid_str), nc_title)
-                        renamed_ok = True
-                    except Exception as exc:
-                        last_err = f"{last_err}; nc:{str(exc)[:40]}".strip("; ")
-            elif session_id:
-                sent_ok, renamed_ok, last_err = _send_and_rename_ws_gc(
-                    session_id=session_id,
-                    ua=ua,
-                    tid_str=tid_str,
-                    text_body=payload,
-                    nc_title=nc_title if use_nc else None,
-                )
-
-            if sent_ok:
-                status_str = f"Sent -> {tid_str}"
+                nc_title = None
                 if use_nc:
-                    status_str += (" + NC" if renamed_ok else " (NC err)")
-                log_multi_gc(job_id, status_str, sent_inc=1, rename_inc=1 if renamed_ok else 0)
-            else:
-                log_multi_gc(job_id, f"Err {tid_str}: {last_err[:45]}")
+                    base_nc = nc_text if nc_text else title_tpl
+                    raw_nc = base_nc.replace("{TARGET}", target_name).strip() or target_name.strip() or "GC"
+                    nc_title = format_nc_title(raw_nc)
 
-            if not is_multi_gc_running(job_id):
-                break
+                sent_ok = False
+                renamed_ok = False
+                last_err = ""
 
-            delay = next_delay(speed_mode)
-            log_multi_gc(job_id, f"Next in {delay:.1f}s ({speed_mode})")
-            slept = 0.0
-            while slept < delay and is_multi_gc_running(job_id):
-                step = min(0.5, delay - slept)
-                time.sleep(step)
-                slept += step
+                if cl is not None:
+                    try:
+                        cl.direct_send(payload, thread_ids=[int(tid_str)])
+                        sent_ok = True
+                    except Exception as exc:
+                        last_err = str(exc)[:60]
+
+                    if use_nc and nc_title:
+                        try:
+                            cl.direct_thread_update_title(int(tid_str), nc_title)
+                            renamed_ok = True
+                        except Exception as exc:
+                            last_err = f"{last_err}; nc:{str(exc)[:40]}".strip("; ")
+                elif session_id:
+                    _ensure_sock()
+                    sent_ok, renamed_ok, last_err = _send_and_rename_ws_gc(
+                        session_id=session_id,
+                        ua=ua,
+                        tid_str=tid_str,
+                        text_body=payload,
+                        nc_title=nc_title if use_nc else None,
+                        sock=mgc_sock,
+                        allow_own_socket=False,
+                    )
+                    if not sent_ok and mgc_sock is not None:
+                        # the shared connection looks dead: drop it, so the next message reconnects once
+                        _close_ws_sock(mgc_sock)
+                        mgc_sock = None
+
+                if sent_ok:
+                    status_str = f"Sent -> {tid_str}"
+                    if use_nc:
+                        status_str += (" + NC" if renamed_ok else " (NC err)")
+                    log_multi_gc(job_id, status_str, sent_inc=1, rename_inc=1 if renamed_ok else 0)
+                else:
+                    log_multi_gc(job_id, f"Err {tid_str}: {last_err[:45]}")
+
+                if not is_multi_gc_running(job_id):
+                    break
+
+                delay = next_delay(speed_mode)
+                log_multi_gc(job_id, f"Next in {delay:.1f}s ({speed_mode})")
+                slept = 0.0
+                while slept < delay and is_multi_gc_running(job_id):
+                    step = min(0.5, delay - slept)
+                    time.sleep(step)
+                    slept += step
+    finally:
+        _close_ws_sock(mgc_sock)
 
     log_multi_gc(job_id, "Stopped")
 
@@ -3444,6 +3534,8 @@ def multi_gc_loop(job_id: str):
 # text message on a timer (text messages only).
 
 FORWARD_MIN_CUSTOM_INTERVAL = 0.1     # seconds (custom interval floor)
+FORWARD_MIN_TOKEN_REFRESH_GAP = 15.0  # seconds; never re-scrape Instagram's pages more often than this
+WS_MIN_RECONNECT_GAP = 10.0           # seconds; never reopen a dropped Multi-GC / task WebSocket more often than this
 FORWARD_MAX_TEXT_LEN = 1000
 
 
@@ -3458,7 +3550,7 @@ def set_forward_running(job_id: str, running: bool):
             forward_jobs[job_id]["running"] = running
 
 
-def log_forward(job_id: str, msg: str, sent_inc: int = 0, to_panel: bool = True):
+def log_forward(job_id: str, msg: str, sent_inc: int = 0, to_panel: bool = True, rename_inc: int = 0):
     global GLOBAL_MESSAGES_SENT
     with tasks_lock:
         job = forward_jobs.get(job_id)
@@ -3467,6 +3559,8 @@ def log_forward(job_id: str, msg: str, sent_inc: int = 0, to_panel: bool = True)
         if sent_inc > 0:
             job["msg_count"] += sent_inc
             GLOBAL_MESSAGES_SENT += sent_inc
+        if rename_inc > 0:
+            job["rename_count"] = job.get("rename_count", 0) + rename_inc
         job["last_event"] = msg
         job["last_update"] = datetime.now().strftime("%H:%M:%S")
     if to_panel:
@@ -3479,6 +3573,58 @@ def _forward_sleep(job_id: str, seconds: float):
         step = min(1.0, seconds - slept)
         time.sleep(step)
         slept += step
+
+
+def _extract_sticker_url(animated_media: Optional[dict]) -> str:
+    """A GIF sent via the GIF-picker button (Instagram's GIF picker is Giphy's): a dict of named
+    renditions (fixed_height, downsized, original, ...), each with its own url."""
+    if not isinstance(animated_media, dict):
+        return ""
+    images = animated_media.get("images") or {}
+    for key in ("fixed_height_still", "fixed_height", "downsized_still", "downsized", "original_still", "original"):
+        node = images.get(key)
+        if isinstance(node, dict) and node.get("url"):
+            return str(node["url"])
+    return ""
+
+
+def _extract_xma_sticker_url(raw_items) -> str:
+    """Instagram's own sticker-drawer stickers arrive wrapped as generic_xma - a wrapper really meant
+    for link/post previews (which carry a target_url). A sticker isn't a link, so it often has no
+    target_url, and libraries that require one silently drop it. This reads the RAW entries (before
+    any such filtering) and tries every field name Instagram is known to use for an attachment's own
+    image, so a plain sticker still yields a usable URL."""
+    if not raw_items:
+        return ""
+    if isinstance(raw_items, dict):
+        raw_items = [raw_items]
+    if not isinstance(raw_items, list):
+        return ""
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("preview_url", "header_icon_url", "media_url", "target_url", "thumbnail_url"):
+            v = item.get(key)
+            if isinstance(v, str) and v.startswith("https://"):
+                return v
+        media = item.get("media") if isinstance(item.get("media"), dict) else None
+        if media:
+            cands = (media.get("image_versions2") or {}).get("candidates") or []
+            if cands:
+                best = max(cands, key=lambda c: int(c.get("width") or 0) * int(c.get("height") or 0))
+                if best.get("url"):
+                    return str(best["url"])
+    return ""
+
+
+def _debug_summary(raw) -> str:
+    """A short, safe preview of an unrecognized message's raw data, shown next to 'can't be forwarded'
+    so that if a kind still goes undetected, the real field names are visible instead of hidden."""
+    try:
+        txt = json.dumps(raw, default=str, ensure_ascii=False)
+    except Exception:
+        txt = str(raw)
+    return txt[:280]
 
 
 def fetch_thread_messages(cl, session_id: Optional[str], ua: Optional[str], tid_str: str, limit: int = 25) -> list[dict]:
@@ -3502,10 +3648,28 @@ def fetch_thread_messages(cl, session_id: Optional[str], ua: Optional[str], tid_
             mtype = str(getattr(m, "item_type", None) or "text")
             sender = str(getattr(m, "user_id", "") or "")
             is_me = bool(getattr(m, "is_sent_by_viewer", False)) or (bool(my_id) and sender == my_id)
+            media = getattr(m, "media", None)
+            image_url = ""
+            kind = "text"
+            if mtype == "media" and media is not None and getattr(media, "media_type", None) == 1:
+                image_url = str(getattr(media, "thumbnail_url", "") or "")
+                kind = "photo"
+            elif mtype == "animated_media":
+                image_url = _extract_sticker_url(getattr(m, "animated_media", None))
+                kind = "sticker" if image_url else "text"
+            elif mtype == "generic_xma":
+                raw_xma = getattr(m, "raw_xma", None) or {}
+                image_url = _extract_xma_sticker_url(raw_xma.get("generic_xma"))
+                kind = "sticker" if image_url else "text"
+            debug = "" if (image_url or (text and mtype == "text")) else _debug_summary(
+                getattr(m, "raw_xma", None) or getattr(m, "animated_media", None) or {"item_type": mtype}
+            )
             out.append({
                 "id": str(m.id), "sender": sender, "is_me": is_me, "type": mtype, "text": text,
                 "time": _fmt(getattr(m, "timestamp", None)),
-                "forwardable": bool(text) and mtype == "text",
+                "kind": kind if image_url else "text", "image_url": image_url,
+                "forwardable": bool(image_url) or (bool(text) and mtype == "text"),
+                "debug": debug,
             })
         return out
 
@@ -3534,11 +3698,31 @@ def fetch_thread_messages(cl, session_id: Optional[str], ua: Optional[str], tid_
                 text = str(it.get("text") or "").strip()
                 mtype = str(it.get("item_type") or "text")
                 sender = str(it.get("user_id") or "")
+                image_url = ""
+                kind = "text"
+                media = it.get("media") if isinstance(it.get("media"), dict) else None
+                if mtype == "media" and media and media.get("media_type") == 1:
+                    cands = (media.get("image_versions2") or {}).get("candidates") or []
+                    if cands:
+                        best = max(cands, key=lambda c: int(c.get("width") or 0) * int(c.get("height") or 0))
+                        image_url = str(best.get("url") or "")
+                        kind = "photo"
+                elif mtype == "animated_media":
+                    image_url = _extract_sticker_url(it.get("animated_media"))
+                    kind = "sticker" if image_url else "text"
+                elif mtype == "generic_xma":
+                    image_url = _extract_xma_sticker_url(it.get("generic_xma"))
+                    kind = "sticker" if image_url else "text"
+                debug = "" if (image_url or (text and mtype == "text")) else _debug_summary(
+                    it.get("generic_xma") or it.get("animated_media") or {"item_type": mtype}
+                )
                 out.append({
                     "id": str(it.get("item_id") or ""), "sender": sender,
                     "is_me": bool(my_id) and sender == my_id, "type": mtype, "text": text,
                     "time": _fmt(it.get("timestamp")),
-                    "forwardable": bool(text) and mtype == "text",
+                    "kind": kind if image_url else "text", "image_url": image_url,
+                    "forwardable": bool(image_url) or (bool(text) and mtype == "text"),
+                    "debug": debug,
                 })
             return out
         except Exception as exc:
@@ -3546,11 +3730,162 @@ def fetch_thread_messages(cl, session_id: Optional[str], ua: Optional[str], tid_
     raise RuntimeError(last_err or "empty response")
 
 
-def send_native_forward(sock, to_thread_id: str, text: str, from_thread_id: str, from_own: bool) -> None:
-    """Send `text` as a real Instagram *forward* (shows the 'Forwarded' label).
+FORWARD_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+FORWARD_MEDIA_CACHE: dict = {}          # (thread_id, message_id) -> (image url, kind), filled by /api/forward/messages
+FORWARD_MEDIA_CACHE_MAX = 400
+
+
+def forward_media_remember(thread_id: str, message_id: str, url: str, kind: str = "photo"):
+    with tasks_lock:
+        if len(FORWARD_MEDIA_CACHE) >= FORWARD_MEDIA_CACHE_MAX:
+            FORWARD_MEDIA_CACHE.pop(next(iter(FORWARD_MEDIA_CACHE)), None)
+        FORWARD_MEDIA_CACHE[(str(thread_id), str(message_id))] = (url, kind)
+
+
+def forward_media_lookup(thread_id: str, message_id: str) -> tuple[Optional[str], str]:
+    with tasks_lock:
+        cached = FORWARD_MEDIA_CACHE.get((str(thread_id), str(message_id)))
+        return cached if cached else (None, "photo")
+
+
+def download_forward_photo(url: str, allow_giphy: bool = False) -> tuple[bytes, str, str]:
+    """Download a photo OR sticker image. Returns (bytes, content_type, filename).
+
+    A "sticker" here is Instagram's GIF/sticker-picker content, which only ever reaches us as a plain
+    still or animated image file (no library here can send Instagram's native sticker bubble - see the
+    note on send_web_photo). WEBP covers both a photo and a static OR animated sticker; GIF is accepted
+    for the same reason.
+
+    Instagram's GIF/sticker picker is Giphy's, so a sticker's own URL is hosted on giphy.com (e.g.
+    media2.giphy.com), never on Instagram's CDN - allow_giphy=True (set only for a sticker) permits that
+    one extra domain; a photo's URL is always Instagram's own CDN and never needs it.
+    """
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    is_ig = host.endswith("cdninstagram.com") or host.endswith("fbcdn.net") or host.endswith("instagram.com")
+    is_giphy = allow_giphy and host.endswith("giphy.com")
+    if parsed.scheme != "https" or not (is_ig or is_giphy):
+        raise ValueError("photo/sticker URL is not an Instagram CDN or Giphy link")
+    resp = requests.get(url, timeout=20, stream=True, headers={"User-Agent": random.choice(WS_UA_POOL)})
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code}")
+    data = b""
+    for chunk in resp.iter_content(65536):
+        data += chunk
+        if len(data) > FORWARD_PHOTO_MAX_BYTES:
+            raise ValueError("file is larger than 10 MB")
+    if data[:3] == b"\xff\xd8\xff":
+        return data, "image/jpeg", "photo.jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return data, "image/png", "photo.png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return data, "image/webp", "sticker.webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return data, "image/gif", "sticker.gif"
+    raise ValueError("the download is not a JPEG / PNG / WEBP / GIF image")
+
+
+# igrapiweb's own text-send fallback only retries on these two codes (see handlers/messages.py);
+# we mirror that instead of blindly re-scraping Instagram's pages on every failure, because repeated,
+# unnecessary page scrapes are themselves an automation signal that can earn warnings or a logout.
+STALE_TOKEN_CODES = (1357054, 1357001)
+
+
+class ForwardSendError(RuntimeError):
+    """A rejected forward/send. `.code` is Instagram's numeric error code, if it gave one."""
+
+    def __init__(self, message: str, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+def _gql_error_detail(resp) -> tuple[str, object]:
+    if isinstance(resp, dict):
+        errs = resp.get("errors")
+        msg = str(errs[0].get("message")) if errs and isinstance(errs[0], dict) else str(resp)
+        return msg[:300].strip(), resp.get("error")
+    return "no data", None
+
+
+def _is_field_exception(msg: str) -> bool:
+    """A GraphQL schema-level rejection ('field_exception', 'unknown field', ...): the mutation itself
+    doesn't accept one of the variables we sent, as opposed to a network hiccup or a real content
+    rejection. Retrying the exact same request would just fail again the same way."""
+    m = msg.lower()
+    return "field_exception" in m or "unknown field" in m or "cannot query field" in m
+
+
+def send_web_photo(sock, to_thread_id: str, photo: dict, forward: bool, from_thread_id: Optional[str],
+                    from_own: bool, tokens: dict) -> None:
+    """Send a photo into a GC over the web session, using the ALREADY-SCRAPED `tokens` the caller holds.
+
+    The photo is uploaded once (photo["fbid"] is reused for every repeat); `forward=True` adds the same
+    forwarded_from_thread_id / is_forwarded_from_own_message fields as a native forward. This function
+    never scrapes Instagram's pages itself; the caller (forward_loop) owns that decision so a job only
+    re-scrapes when it actually needs to, not on every failed send.
+    """
+    from igrapiweb.graphql import build_media_send_variables, web_graphql_call, web_mercury_upload
+
+    to_short = sock._short_thread_id(to_thread_id)
+    referer = f"https://www.instagram.com/direct/t/{to_thread_id}/"
+
+    def _upload():
+        fbid = web_mercury_upload(
+            sock.cookies, photo["bytes"], kind="photo", content_type=photo.get("ctype"),
+            filename=photo.get("fname"), proxy=sock.proxy, tokens=tokens, referer=referer,
+        )
+        if not fbid:
+            raise ForwardSendError("photo upload returned no attachment id")
+        photo["fbid"] = str(fbid)
+
+    if not photo.get("fbid"):
+        _upload()
+
+    def _send_once(with_forward_fields: bool):
+        variables = build_media_send_variables(to_short, photo["fbid"])
+        if with_forward_fields and forward and from_thread_id:
+            variables["forwarded_from_thread_id"] = str(sock._short_thread_id(from_thread_id))
+            variables["is_forwarded_from_own_message"] = bool(from_own)
+        return web_graphql_call(sock.cookies, "media_send", variables, proxy=sock.proxy, referer=referer, tokens=tokens)
+
+    want_forward_fields = forward and bool(from_thread_id) and not photo.get("forward_fields_rejected")
+    resp = _send_once(want_forward_fields)
+    if isinstance(resp, dict) and resp.get("data") and not resp.get("errors"):
+        return
+    msg, code = _gql_error_detail(resp)
+
+    # Instagram's photo-send mutation can reject forwarded_from_thread_id / is_forwarded_from_own_message
+    # outright (a schema-level "field_exception", not a real content rejection). When that happens, send
+    # the SAME photo again without those two fields - the picture still gets delivered, just without the
+    # "Forwarded" label - and remember this for the rest of the job so it doesn't retry the rejected
+    # fields on every later send too.
+    if want_forward_fields and _is_field_exception(msg):
+        photo["forward_fields_rejected"] = True
+        resp = _send_once(False)
+        if isinstance(resp, dict) and resp.get("data") and not resp.get("errors"):
+            photo["sent_without_forward_label"] = True
+            return
+        msg, code = _gql_error_detail(resp)
+
+    # a stale/invalid attachment id re-uploads ONCE per job (not once per retry, to avoid extra uploads)
+    if not photo.get("reuploaded") and any(k in msg.lower() for k in ("attachment", "media", "expired", "not found")):
+        photo["reuploaded"] = True
+        photo["fbid"] = None
+        _upload()
+        resp = _send_once(want_forward_fields and not photo.get("forward_fields_rejected"))
+        if isinstance(resp, dict) and resp.get("data") and not resp.get("errors"):
+            return
+        msg, code = _gql_error_detail(resp)
+    raise ForwardSendError(f"Instagram rejected the photo ({msg or 'no data'})", code)
+
+
+def send_native_forward(sock, to_thread_id: str, text: str, from_thread_id: str, from_own: bool, tokens: dict) -> None:
+    """Send `text` as a real Instagram *forward* (shows the 'Forwarded' label), using the caller's `tokens`.
 
     igrapiweb's text-send mutation carries `forwarded_from_thread_id` / `is_forwarded_from_own_message`
-    but its public API always leaves them empty, so we build the same mutation and fill them in.
+    but its public API always leaves them empty, so we build the same mutation and fill them in. This
+    function does not scrape tokens itself; see the note on send_web_photo above for why.
     """
     from igrapiweb.graphql import build_text_send_variables, web_graphql_call
 
@@ -3559,21 +3894,11 @@ def send_native_forward(sock, to_thread_id: str, text: str, from_thread_id: str,
     variables = build_text_send_variables(to_short, text)
     variables["forwarded_from_thread_id"] = str(sock._short_thread_id(from_thread_id))
     variables["is_forwarded_from_own_message"] = bool(from_own)
-
-    last = None
-    for force_tokens in (False, True):          # second attempt re-scrapes the web tokens
-        last = web_graphql_call(
-            sock.cookies, "text_send", variables,
-            proxy=sock.proxy, referer=referer,
-            tokens=sock._gql_token_bundle(force=force_tokens),
-        )
-        if isinstance(last, dict) and last.get("data") and not last.get("errors"):
-            return
-    detail = ""
-    if isinstance(last, dict):
-        errs = last.get("errors")
-        detail = (str(errs[0].get("message")) if errs and isinstance(errs[0], dict) else str(last))[:70]
-    raise RuntimeError(f"Instagram rejected the forward ({detail or 'no data'})")
+    resp = web_graphql_call(sock.cookies, "text_send", variables, proxy=sock.proxy, referer=referer, tokens=tokens)
+    if isinstance(resp, dict) and resp.get("data") and not resp.get("errors"):
+        return
+    msg, code = _gql_error_detail(resp)
+    raise ForwardSendError(f"Instagram rejected the forward ({msg or 'no data'})", code)
 
 
 def forward_loop(job_id: str):
@@ -3592,30 +3917,96 @@ def forward_loop(job_id: str):
         mode = job.get("mode", "copy")
         source_thread_id = job.get("source_thread_id")
         from_own = bool(job.get("from_own", False))
+        use_nc = bool(job.get("use_nc", False))
+        nc_text = (job.get("nc_text") or "").strip()
+        target_name = (job.get("target_name") or "").strip()
+        kind = job.get("kind", "text")
+        photo = job.get("photo")
+
+    rename_sid = session_id or clean_session_id((getattr(cl, "sessionid", "") or "") if cl is not None else "")
+
+    def _nc_title() -> str:
+        base = nc_text if nc_text else get_active_group_title_template()
+        raw = base.replace("{TARGET}", target_name).strip() or target_name or "GC"
+        return format_nc_title(raw)
+
+    def _rename_gc(tid_str: str) -> tuple[bool, str]:
+        """NC: rename this GC (saved account first, web session as fallback)."""
+        title = _nc_title()
+        err = ""
+        if cl is not None:
+            try:
+                cl.direct_thread_update_title(int(tid_str), title)
+                return True, ""
+            except Exception as exc:
+                err = str(exc)[:40]
+        if rename_sid:
+            r_ok, r_err = _rename_thread_by_session(rename_sid, ua, tid_str, title)
+            if r_ok:
+                return True, ""
+            err = r_err or err
+        return False, err or "no rename method"
 
     fwd_sock = None
-    if mode == "forward":
+    fwd_tokens = None
+    last_token_refresh = 0.0
+
+    def _refresh_tokens():
+        nonlocal fwd_tokens, last_token_refresh
+        fwd_tokens = fwd_sock._gql_token_bundle(force=True)
+        last_token_refresh = time.time()
+
+    if mode == "forward" or kind in ("photo", "sticker"):
         try:
             fsid = session_id or clean_session_id((getattr(cl, "sessionid", "") or "") if cl is not None else "")
             if not fsid:
                 raise RuntimeError("no session ID available")
             fwd_sock = make_ig_web_socket(sessionid=fsid, user_agent=ua)
+            _refresh_tokens()            # one scrape for the whole job; reused for every target and retry
         except Exception as exc:
-            log_forward(job_id, f"Cannot start native forward: {str(exc)[:60]}")
+            log_forward(job_id, f"Cannot start web sender: {str(exc)[:60]}")
             set_forward_running(job_id, False)
             return
     verb = "Forwarded" if mode == "forward" else "Copied"
+    if kind in ("photo", "sticker"):
+        verb += f" {kind}"
 
-    chatty = not (interval and interval < 1.0)      # sub-second gaps: keep the panel log quiet
+    def _live():
+        """Current speed / custom interval / change counter (the adjust endpoint edits these while running)."""
+        with tasks_lock:
+            j = forward_jobs.get(job_id, {})
+            return j.get("speed_mode", "slow"), j.get("interval_sec"), j.get("delay_ver", 0)
+
+    def _chatty() -> bool:
+        iv = _live()[1]
+        return not (iv and iv < 1.0)                 # sub-second gaps: keep the panel log quiet
 
     def _delay() -> float:
-        if interval:
-            return max(FORWARD_MIN_CUSTOM_INTERVAL, interval * random.uniform(0.9, 1.15))
-        return next_delay(speed_mode)
+        spd, iv, _ = _live()
+        if iv:
+            return max(FORWARD_MIN_CUSTOM_INTERVAL, iv * random.uniform(0.9, 1.15))
+        return next_delay(spd)
+
+    def _wait_next(t_ref: float):
+        """Wait until t_ref + delay. A live delay change re-times the wait from the last send."""
+        ver = _live()[2]
+        d = _delay()
+        target = t_ref + d
+        if _chatty():
+            log_forward(job_id, f"Next in {d:.1f}s")
+        while is_forward_running(job_id):
+            remaining = target - time.time()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.2, remaining))
+            cur = _live()[2]
+            if cur != ver:
+                ver = cur
+                target = t_ref + _delay()
 
     sent_total = 0
     finished_by_count = False
-    log_forward(job_id, f"Started {mode} ({len(thread_ids)} GC(s), {'custom ' + str(interval) + 's' if interval else speed_mode})")
+    log_forward(job_id, f"Started {mode} {'with NC' if use_nc else 'without NC'} ({len(thread_ids)} GC(s), {'custom ' + str(interval) + 's' if interval else speed_mode})")
 
     while is_forward_running(job_id) and not finished_by_count:
         for tid_str in thread_ids:
@@ -3626,8 +4017,10 @@ def forward_loop(job_id: str):
                 if not is_forward_running(job_id):
                     break
                 try:
-                    if fwd_sock is not None:
-                        send_native_forward(fwd_sock, tid_str, text, source_thread_id, from_own)
+                    if kind in ("photo", "sticker"):
+                        send_web_photo(fwd_sock, tid_str, photo, mode == "forward", source_thread_id, from_own, fwd_tokens)
+                    elif fwd_sock is not None:
+                        send_native_forward(fwd_sock, tid_str, text, source_thread_id, from_own, fwd_tokens)
                     elif cl is not None:
                         cl.direct_send(text, thread_ids=[int(tid_str)])
                     elif session_id:
@@ -3640,8 +4033,24 @@ def forward_loop(job_id: str):
                         raise RuntimeError("No sender client or session")
                     ok = True
                     break
+                except ForwardSendError as exc:
+                    code = getattr(exc, "code", None)
+                    last_err = f"{str(exc)[:90]}" + (f" [code {code}]" if code else "")
+                    if (
+                        code in STALE_TOKEN_CODES and fwd_sock is not None
+                        and (time.time() - last_token_refresh) >= FORWARD_MIN_TOKEN_REFRESH_GAP
+                    ):
+                        log_forward(job_id, f"Session tokens look stale (code {code}) - refreshing once, then retrying")
+                        try:
+                            _refresh_tokens()
+                        except Exception as rexc:
+                            log_forward(job_id, f"Token refresh failed: {str(rexc)[:60]}")
+                        continue        # same attempt budget, but no extra wait: the refresh already took time
+                    wait = min(30 * attempt, 120)
+                    log_forward(job_id, f"Retry {attempt}/{MAX_RETRIES} ({last_err}) in {wait}s")
+                    _forward_sleep(job_id, wait)
                 except Exception as exc:
-                    last_err = str(exc)[:45]
+                    last_err = str(exc)[:90]
                     wait = min(30 * attempt, 120)
                     log_forward(job_id, f"Retry {attempt}/{MAX_RETRIES} ({last_err}) in {wait}s")
                     _forward_sleep(job_id, wait)
@@ -3649,7 +4058,18 @@ def forward_loop(job_id: str):
             if ok:
                 sent_total += 1
                 suffix = f"/{max_count}" if max_count else ""
-                log_forward(job_id, f"{verb} to {tid_str} ({sent_total}{suffix})", sent_inc=1, to_panel=chatty)
+                nc_note, renamed = "", False
+                if use_nc and is_forward_running(job_id):
+                    renamed, nc_err = _rename_gc(tid_str)
+                    nc_note = " + NC" if renamed else f" (NC err: {nc_err[:30]})"
+                if kind in ("photo", "sticker") and photo and photo.get("sent_without_forward_label") and not photo.get("label_notice_logged"):
+                    photo["label_notice_logged"] = True
+                    log_forward(job_id, "Note: Instagram's photo API rejected the 'Forwarded' tag for this "
+                                         "job - sending the image itself instead, without that label.")
+                log_forward(
+                    job_id, f"{verb} to {tid_str} ({sent_total}{suffix}){nc_note}",
+                    sent_inc=1, rename_inc=1 if renamed else 0, to_panel=_chatty(),
+                )
                 if max_count and sent_total >= max_count:
                     finished_by_count = True
                     break
@@ -3658,10 +4078,7 @@ def forward_loop(job_id: str):
 
             if not is_forward_running(job_id):
                 break
-            d = _delay()
-            if chatty:
-                log_forward(job_id, f"Next in {d:.1f}s")
-            _forward_sleep(job_id, d)
+            _wait_next(time.time())
 
     set_forward_running(job_id, False)
     log_forward(job_id, f"Finished ({sent_total} sent)" if finished_by_count else "Stopped")
@@ -3672,13 +4089,23 @@ class StartForwardReq(BaseModel):
     ws_uid: Optional[str] = None
     session_id: Optional[str] = None
     thread_ids: list[str]
-    text: str
+    text: Optional[str] = ""
+    photo_message_id: Optional[str] = None     # id of a photo message from the loaded list
     speed_mode: Optional[str] = "slow"
     interval_sec: Optional[float] = None
     max_count: Optional[int] = None
     mode: Optional[str] = "forward"            # "forward" = native Forwarded message, "copy" = plain re-send
     source_thread_id: Optional[str] = None     # GC the selected message was read from
     from_own: Optional[bool] = False           # was the selected message sent by this account
+    use_nc: Optional[bool] = False             # rename each GC right after forwarding into it
+    nc_text: Optional[str] = ""                # GC name to use (blank = Group Name Template)
+    target_name: Optional[str] = ""            # replaces {TARGET} in the NC title
+
+
+class ForwardAdjustReq(BaseModel):
+    delta: Optional[float] = None          # +/- seconds on the current delay
+    speed_mode: Optional[str] = None       # switch to the fast / slow preset
+    interval_sec: Optional[float] = None   # set an exact custom interval
 
 
 class SessionLoginReq(BaseModel):
@@ -3938,6 +4365,10 @@ async def api_state(x_panel_token: Optional[str] = Header(default=None), token: 
                     "interval_sec": j.get("interval_sec"),
                     "max_count": j.get("max_count"),
                     "mode": j.get("mode", "copy"),
+                    "kind": j.get("kind", "text"),
+                    "source_thread_id": str(j.get("source_thread_id") or ""),
+                    "use_nc": bool(j.get("use_nc", False)),
+                    "rename_count": j.get("rename_count", 0),
                     "running": bool(j.get("running", False)),
                     "msg_count": j.get("msg_count", 0),
                     "last_event": j.get("last_event", ""),
@@ -5225,6 +5656,11 @@ def api_forward_messages(
         msgs = fetch_thread_messages(cl, sid, ua, tids[0], limit)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not load messages: {str(exc)[:120]}")
+    for m in msgs:                       # keep photo/sticker URLs server-side; the browser only gets a preview link
+        url = m.pop("image_url", "")
+        if url:
+            forward_media_remember(tids[0], m["id"], url, m.get("kind", "photo"))
+            m["thumb"] = url
     return {"ok": True, "thread_id": tids[0], "messages": msgs}
 
 
@@ -5256,7 +5692,8 @@ def api_forward_start(
         raise HTTPException(status_code=400, detail="speed_mode must be 'slow' or 'fast'.")
     if not tids:
         raise HTTPException(status_code=400, detail="Select or enter at least 1 valid numeric GC thread ID.")
-    if not text:
+    photo_id = (body.photo_message_id or "").strip()
+    if not text and not photo_id:
         raise HTTPException(status_code=400, detail="Select a message (or type the text) to forward.")
     if len(text) > FORWARD_MAX_TEXT_LEN:
         raise HTTPException(status_code=400, detail=f"Message is too long (max {FORWARD_MAX_TEXT_LEN} characters).")
@@ -5270,6 +5707,29 @@ def api_forward_start(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    photo_state = None
+    media_kind = "text"
+    if photo_id:
+        src_p = parse_thread_ids([body.source_thread_id or ""])
+        if not src_p:
+            raise HTTPException(status_code=400, detail="Pick the photo/sticker from the loaded list so the panel knows which GC it came from.")
+        if not IGRAPIWEB_AVAILABLE or make_ig_web_socket is None:
+            raise HTTPException(status_code=400, detail="Sending photos/stickers needs igrapiweb installed (pip install igrapiweb).")
+        photo_sid = sid or clean_session_id((getattr(cl, "sessionid", "") or "") if cl is not None else "")
+        if not photo_sid:
+            raise HTTPException(status_code=400, detail="Sending photos/stickers needs a web session ID for this login.")
+        photo_url, media_kind = forward_media_lookup(src_p[0], photo_id)
+        if not photo_url:
+            raise HTTPException(status_code=400, detail="That photo/sticker is no longer in the loaded list. Click Load Messages and pick it again.")
+        try:
+            pdata, pctype, pname = download_forward_photo(photo_url, allow_giphy=(media_kind == "sticker"))
+        except Exception as exc:
+            label = "sticker" if media_kind == "sticker" else "photo"
+            raise HTTPException(status_code=502, detail=f"Could not download the {label}: {str(exc)[:100]}")
+        photo_state = {"bytes": pdata, "fbid": None, "ctype": pctype, "fname": pname}
+        source_tid = source_tid or src_p[0]
+        text = ""
+
     job_id = f"F{uuid.uuid4().hex[:6].upper()}"
     with tasks_lock:
         forward_jobs[job_id] = {
@@ -5280,13 +5740,19 @@ def api_forward_start(
             "label": label,
             "thread_ids": tids,
             "text": text,
-            "preview": text[:60],
+            "kind": media_kind if photo_state else "text",
+            "photo": photo_state,
+            "preview": ("🪄 Sticker" if media_kind == "sticker" else "📷 Photo") if photo_state else text[:60],
             "speed_mode": speed,
             "interval_sec": interval,
             "max_count": max_count,
             "mode": mode,
             "source_thread_id": source_tid,
             "from_own": bool(body.from_own),
+            "use_nc": bool(body.use_nc),
+            "nc_text": (body.nc_text or "").strip()[:75],
+            "target_name": (body.target_name or "").strip()[:75],
+            "rename_count": 0,
             "running": True,
             "msg_count": 0,
             "last_event": f"Queued ({len(tids)} GC(s))",
@@ -5295,7 +5761,44 @@ def api_forward_start(
 
     threading.Thread(target=forward_loop, args=(job_id,), daemon=True).start()
     return {"ok": True, "job_id": job_id, "thread_ids": tids, "speed_mode": speed, "mode": mode,
-            "interval_sec": interval, "max_count": max_count}
+            "use_nc": bool(body.use_nc), "interval_sec": interval, "max_count": max_count}
+
+
+@app.post("/api/forward/{job_id}/adjust")
+def api_forward_adjust(
+    job_id: str,
+    body: ForwardAdjustReq,
+    x_panel_token: Optional[str] = Header(default=None),
+    token: Optional[str] = None,
+):
+    """Change a forward job's delay while it runs (same idea as the WS 'Msg -0.1 / +0.1' buttons)."""
+    verify_auth(x_panel_token, token)
+    if body.delta is None and body.speed_mode is None and body.interval_sec is None:
+        raise HTTPException(status_code=400, detail="Send delta, speed_mode or interval_sec.")
+    new_speed = None
+    if body.speed_mode is not None:
+        new_speed = body.speed_mode.strip().lower()
+        if new_speed not in ("slow", "fast"):
+            raise HTTPException(status_code=400, detail="speed_mode must be 'slow' or 'fast'.")
+    if body.interval_sec is not None and not (FORWARD_MIN_CUSTOM_INTERVAL <= body.interval_sec <= 3600):
+        raise HTTPException(status_code=400, detail=f"Interval must be {FORWARD_MIN_CUSTOM_INTERVAL:g}-3600 seconds.")
+    with tasks_lock:
+        job = forward_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Forward job not found.")
+        if new_speed is not None:
+            job["speed_mode"] = new_speed
+            job["interval_sec"] = None
+        if body.interval_sec is not None:
+            job["interval_sec"] = round(float(body.interval_sec), 2)
+        if body.delta is not None:
+            cur = job.get("interval_sec") or (9.0 if job.get("speed_mode") == "fast" else 55.0)
+            job["interval_sec"] = round(min(3600.0, max(FORWARD_MIN_CUSTOM_INTERVAL, cur + float(body.delta))), 2)
+        job["delay_ver"] = job.get("delay_ver", 0) + 1
+        out_speed, out_iv = job.get("speed_mode"), job.get("interval_sec")
+    desc = f"{out_iv:g}s custom" if out_iv else f"{out_speed} preset"
+    log_forward(job_id, f"Delay changed -> {desc}")
+    return {"ok": True, "job_id": job_id, "speed_mode": out_speed, "interval_sec": out_iv}
 
 
 @app.post("/api/forward/{job_id}/stop")
@@ -5307,6 +5810,38 @@ def api_forward_stop(
     verify_auth(x_panel_token, token)
     set_forward_running(job_id, False)
     return {"ok": True, "job_id": job_id}
+
+
+@app.delete("/api/forward/{job_id}")
+def api_forward_delete(
+    job_id: str,
+    x_panel_token: Optional[str] = Header(default=None),
+    token: Optional[str] = None,
+):
+    """Remove one stopped forward job from the list. A still-running job must be stopped first."""
+    verify_auth(x_panel_token, token)
+    with tasks_lock:
+        job = forward_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Forward job not found.")
+        if job.get("running"):
+            raise HTTPException(status_code=400, detail="Stop this job before deleting it.")
+        forward_jobs.pop(job_id, None)
+    return {"ok": True, "job_id": job_id}
+
+
+@app.post("/api/forward/clear-stopped")
+def api_forward_clear_stopped(
+    x_panel_token: Optional[str] = Header(default=None),
+    token: Optional[str] = None,
+):
+    """Remove every stopped/finished forward job in one go, leaving running jobs untouched."""
+    verify_auth(x_panel_token, token)
+    with tasks_lock:
+        stopped_ids = [jid for jid, j in forward_jobs.items() if not j.get("running")]
+        for jid in stopped_ids:
+            forward_jobs.pop(jid, None)
+    return {"ok": True, "deleted": len(stopped_ids)}
 
 
 @app.post("/api/tasks/stop-all")
@@ -5650,19 +6185,26 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <div class="card">
       <h2>3b. Forward Selected Message (Repeat in GC)</h2>
-      <div class="muted">Pick a message from the GC and it is forwarded again and again. <strong>Forward</strong> sends it as a real Instagram forward (shows the "Forwarded" label); <strong>Copy</strong> just re-sends the plain text. Text messages only. Fast and slow use the same timing as the other senders.</div>
+      <div class="muted">Fetch a message from one GC (<strong>From</strong>) and send it into other GC(s) (<strong>To</strong>), again and again. Sends text, photos, and GIF/sticker-picker stickers; a sticker always goes out as its image file (static or animated), since the libraries this panel uses can't send Instagram's native sticker bubble. Leave To blank to send back into the same GC. With several To GCs, they are sent one at a time, in order, with the delay between each send. <strong>Forward</strong> sends it as a real Instagram forward (shows the "Forwarded" label); <strong>Copy</strong> just re-sends the plain text. Text messages only. Fast and slow use the same timing as the other senders.</div>
 
       <div class="grid-2" style="margin-top:8px;">
         <div>
           <label>WS Session / Login</label>
           <select id="fwdLoginSelect"></select>
 
-          <label>GC Thread ID(s) (blank = Selected Thread IDs from section 2). Messages are loaded from the first one.</label>
-          <input id="fwdThreadIds" placeholder="Paste GC thread ID(s), or use Fetch GCs / Copy Selected" />
+          <label>From GC: thread to fetch the message from</label>
+          <input id="fwdSourceThread" placeholder="Source GC thread ID" />
+
+          <label>To GC(s): thread(s) to send into (blank = same as From)</label>
+          <input id="fwdThreadIds" placeholder="Target GC thread ID(s), comma separated" />
+
           <div class="row">
-            <button class="secondary" onclick="fwdCopySelected()">Copy Selected GCs</button>
-            <button class="secondary" onclick="globalFetchChats('fwdThreadIds', true)">🌐 Fetch GCs</button>
-            <button onclick="loadForwardMessages()">Load Messages</button>
+            <button class="secondary" onclick="fwdUseSelected('from')">Selected → From</button>
+            <button class="secondary" onclick="fwdUseSelected('to')">Selected → To</button>
+            <button class="secondary" onclick="globalFetchChats('fwdThreadIds', true)">🌐 Fetch GCs → To</button>
+          </div>
+          <div class="row">
+            <button onclick="loadForwardMessages()">Load Messages from From GC</button>
             <span class="muted" id="fwdMsgStatus"></span>
           </div>
           <div id="fwdMessagesBox" class="picker-box"></div>
@@ -5674,7 +6216,7 @@ HTML_PAGE = """<!DOCTYPE html>
             <option value="copy">Copy (plain text re-send)</option>
           </select>
 
-          <label>Message to repeat (click a message on the left; Forward mode needs a picked message, Copy mode lets you edit it)</label>
+          <label>Message to repeat (click a text, photo or sticker message on the left; Forward mode needs a picked message, Copy mode lets you edit text)</label>
           <textarea id="fwdText" rows="4" placeholder="Selected message text appears here"></textarea>
 
           <div class="two-col-inline">
@@ -5693,6 +6235,22 @@ HTML_PAGE = """<!DOCTYPE html>
 
           <label>Stop after this many sends (optional)</label>
           <input id="fwdCount" type="number" min="1" max="10000" placeholder="blank = keep going until stopped" />
+
+          <div class="two-col-inline">
+            <div>
+              <label>NC Option</label>
+              <select id="fwdNcMode">
+                <option value="false" selected>Without NC (send only)</option>
+                <option value="true">With NC (send, then rename that GC)</option>
+              </select>
+            </div>
+            <div>
+              <label>Target name for {TARGET} in the NC title (optional)</label>
+              <input id="fwdTargetName" placeholder="Used if the GC name template has {TARGET}" />
+            </div>
+          </div>
+          <label>New GC Name Text (optional, blank = Group Name Template)</label>
+          <input id="fwdNcText" placeholder="Optional GC name after each send" />
         </div>
       </div>
 
@@ -5700,6 +6258,9 @@ HTML_PAGE = """<!DOCTYPE html>
         <button onclick="startForward()">Start Forward Loop</button>
       </div>
 
+      <div class="row" style="margin-top:8px;">
+        <button class="secondary" onclick="clearStoppedForwards()">🗑️ Clear Stopped Jobs</button>
+      </div>
       <div id="fwdJobsList" class="muted" style="margin-top:10px;">No forward jobs yet.</div>
     </div>
 
@@ -6511,11 +7072,23 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div><strong>${escapeHtml(j.job_id)}</strong> · ${escapeHtml(j.label)} · <strong>${escapeHtml(j.preview)}</strong>
                   <span class="badge ${j.running ? "on" : "off"}">${j.running ? "RUNNING" : "STOPPED"}</span>
                   <span class="badge speed-badge">${j.interval_sec ? escapeHtml(String(j.interval_sec)) + "S" : escapeHtml((j.speed_mode || "slow").toUpperCase())}</span>
-                  <span class="badge">${j.mode === "forward" ? "FORWARD" : "COPY"}</span>
+                  <span class="badge">${j.mode === "forward" ? "FORWARD" : "COPY"}${j.kind === "photo" ? " · PHOTO" : ""}${j.kind === "sticker" ? " · STICKER" : ""}</span>
+                  <span class="badge">${j.use_nc ? "WITH NC" : "NO NC"}</span>
                 </div>
-                <div class="muted">GCs: ${(j.thread_ids || []).length} · Sent: ${j.msg_count}${j.max_count ? " / " + j.max_count : ""} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
+                <div class="muted">${j.source_thread_id ? "From " + escapeHtml(j.source_thread_id) + " → " : ""}${(j.thread_ids || []).length} GC(s) · Sent: ${j.msg_count}${j.max_count ? " / " + j.max_count : ""}${j.use_nc ? " · Renamed: " + (j.rename_count || 0) : ""} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
+                ${j.running ? `<div class="row" style="margin-top:6px;">
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', -1)">Delay -1</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', -0.1)">Delay -0.1</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', 0.1)">Delay +0.1</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', 1)">Delay +1</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', null, null, 0.1)">0.1s</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', null, 'fast')">Fast</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', null, 'slow')">Slow</button>
+                </div>` : ""}
               </div>
-              ${j.running ? `<button class="danger" onclick="stopForward('${escapeHtml(j.job_id)}')">Stop</button>` : ""}
+              ${j.running
+                ? `<button class="danger" onclick="stopForward('${escapeHtml(j.job_id)}')">Stop</button>`
+                : `<button class="secondary" onclick="deleteForward('${escapeHtml(j.job_id)}')">Delete</button>`}
             </div>
           `).join("");
         }
@@ -6787,25 +7360,45 @@ HTML_PAGE = """<!DOCTYPE html>
     let fwdLoadedThread = "";
     let fwdSelected = null;
 
-    function fwdThreadList() {
+    function fwdToList() {
       const raw = document.getElementById("fwdThreadIds").value.trim();
-      return raw ? parseThreadStringList(raw) : getSelectedThreadStrings();
+      return raw ? parseThreadStringList(raw) : [];
     }
 
-    function fwdCopySelected() {
+    function fwdFromThread() {
+      const raw = document.getElementById("fwdSourceThread").value.trim();
+      const list = raw ? parseThreadStringList(raw) : [];
+      if (list.length) return list[0];
+      const to = fwdToList();              // blank From = first To GC
+      return to.length ? to[0] : "";
+    }
+
+    function fwdTargets() {
+      const to = fwdToList();
+      if (to.length) return to;
+      const from = fwdFromThread();        // blank To = same GC as From
+      return from ? [from] : [];
+    }
+
+    function fwdUseSelected(which) {
       const tids = getSelectedThreadStrings();
       if (!tids.length) return showToast("Select or enter GC thread IDs first", true);
-      document.getElementById("fwdThreadIds").value = tids.join(", ");
-      showToast(`Copied ${tids.length} GC ID(s)`);
+      if (which === "from") {
+        document.getElementById("fwdSourceThread").value = tids[0];
+        showToast("From GC set");
+      } else {
+        document.getElementById("fwdThreadIds").value = tids.join(", ");
+        showToast(`To GC(s): ${tids.length}`);
+      }
     }
 
     async function loadForwardMessages() {
       const status = document.getElementById("fwdMsgStatus");
       try {
-        const tids = fwdThreadList();
-        if (!tids.length) return showToast("Pick or enter a GC thread ID first", true);
+        const fromTid = fwdFromThread();
+        if (!fromTid) return showToast("Enter the From GC thread ID first", true);
         const parsed = parseSelectedLogin(document.getElementById("fwdLoginSelect").value);
-        const params = new URLSearchParams({ thread_id: tids[0], limit: "30" });
+        const params = new URLSearchParams({ thread_id: fromTid, limit: "30" });
         if (parsed.ws_uid) params.set("ws_uid", parsed.ws_uid);
         if (parsed.username) params.set("username", parsed.username);
         const sidOverride = (document.getElementById("globalSessionId")?.value || "").trim();
@@ -6813,8 +7406,9 @@ HTML_PAGE = """<!DOCTYPE html>
         status.textContent = "Loading...";
         const { data } = await api(`/api/forward/messages?${params.toString()}`, "GET", null, 60000);
         fwdLoadedMessages = data.messages || [];
-        fwdLoadedThread = data.thread_id || tids[0];
+        fwdLoadedThread = data.thread_id || fromTid;
         fwdSelected = null;
+        document.getElementById("fwdText").readOnly = false;
         renderForwardMessages();
         status.textContent = `${fwdLoadedMessages.length} message(s) loaded`;
       } catch (e) {
@@ -6829,7 +7423,13 @@ HTML_PAGE = """<!DOCTYPE html>
       box.innerHTML = fwdLoadedMessages.map((m, i) => {
         const who = m.is_me ? "You" : `ID ${escapeHtml(m.sender || "?")}`;
         const short = (m.text || "").length > 160 ? m.text.slice(0, 160) + "…" : (m.text || "");
-        const body = m.text ? escapeHtml(short) : `<span class="muted">[${escapeHtml(m.type || "media")}] can't be forwarded</span>`;
+        const mediaLabel = m.kind === "sticker" ? "🪄 Sticker" : (m.kind === "photo" ? "📷 Photo" : "");
+        const unhandled = !mediaLabel && !m.text;
+        const body = mediaLabel
+          ? `${mediaLabel}${m.thumb ? `<img src="${escapeHtml(m.thumb)}" referrerpolicy="no-referrer" style="display:block;max-height:64px;border-radius:6px;margin-top:4px;" />` : ""}`
+          : (m.text ? escapeHtml(short)
+            : `<span class="muted">[${escapeHtml(m.type || "media")}] can't be forwarded</span>`
+              + (unhandled && m.debug ? `<div class="muted" style="font-size:11px;margin-top:3px;word-break:break-all;">${escapeHtml(m.debug)}</div>` : ""));
         return `<button type="button" class="pick-btn secondary" ${m.forwardable ? "" : "disabled"} onclick="selectForwardMessage(${i})">
           <span><strong>${who}</strong> · <span class="muted">${escapeHtml(m.time || "")}</span><br/>${body}</span>
         </button>`;
@@ -6838,23 +7438,36 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function selectForwardMessage(i) {
       const m = fwdLoadedMessages[i];
-      if (!m || !m.text) return;
-      document.getElementById("fwdText").value = m.text;
-      fwdSelected = { text: m.text, from_own: !!m.is_me, thread: fwdLoadedThread };
+      if (!m) return;
+      const box = document.getElementById("fwdText");
+      if (m.kind === "photo" || m.kind === "sticker") {
+        box.value = m.kind === "sticker" ? "🪄 Sticker selected" : "📷 Photo selected";
+        box.readOnly = true;
+        fwdSelected = { kind: m.kind, id: m.id, text: "", from_own: !!m.is_me, thread: fwdLoadedThread };
+        showToast(m.kind === "sticker" ? "Sticker selected" : "Photo selected");
+        return;
+      }
+      if (!m.text) return;
+      box.readOnly = false;
+      box.value = m.text;
+      fwdSelected = { kind: "text", id: m.id, text: m.text, from_own: !!m.is_me, thread: fwdLoadedThread };
       showToast("Message selected");
     }
 
     async function startForward() {
       try {
         const parsed = parseSelectedLogin(document.getElementById("fwdLoginSelect").value);
-        const thread_ids = fwdThreadList();
+        const thread_ids = fwdTargets();
         const text = document.getElementById("fwdText").value.trim();
-        if (!thread_ids.length) return showToast("Pick or enter at least 1 GC thread ID", true);
-        if (!text) return showToast("Select a message (or type the text) to forward", true);
+        if (!thread_ids.length) return showToast("Enter the From GC and/or at least 1 To GC", true);
+        const isPhoto = !!(fwdSelected && (fwdSelected.kind === "photo" || fwdSelected.kind === "sticker"));
+        if (!text && !isPhoto) return showToast("Select a message (or type the text) to forward", true);
         const mode = document.getElementById("fwdMode").value;
+        if (isPhoto && fwdSelected.thread !== fwdFromThread()) return showToast("The From GC changed. Click Load Messages and pick the photo again", true);
         if (mode === "forward") {
           if (!fwdSelected) return showToast("Forward mode: click a message in the loaded list first (or switch to Copy)", true);
-          if (fwdSelected.text !== text) return showToast("You edited the text. A forward sends the original, so reselect the message or switch to Copy", true);
+          if (fwdSelected.thread !== fwdFromThread()) return showToast("The From GC changed. Click Load Messages and pick the message again", true);
+          if (!isPhoto && fwdSelected.text !== text) return showToast("You edited the text. A forward sends the original, so reselect the message or switch to Copy", true);
         }
         const intervalRaw = document.getElementById("fwdInterval").value.trim();
         const countRaw = document.getElementById("fwdCount").value.trim();
@@ -6862,15 +7475,31 @@ HTML_PAGE = """<!DOCTYPE html>
           username: parsed.username,
           ws_uid: parsed.ws_uid,
           thread_ids,
-          text,
+          text: isPhoto ? "" : text,
+          photo_message_id: isPhoto ? fwdSelected.id : null,
           speed_mode: document.getElementById("fwdSpeed").value,
           interval_sec: intervalRaw ? Number(intervalRaw) : null,
           max_count: countRaw ? parseInt(countRaw, 10) : null,
           mode,
-          source_thread_id: mode === "forward" ? fwdSelected.thread : null,
-          from_own: mode === "forward" ? fwdSelected.from_own : false,
+          use_nc: document.getElementById("fwdNcMode").value === "true",
+          nc_text: document.getElementById("fwdNcText").value.trim(),
+          target_name: document.getElementById("fwdTargetName").value.trim() || document.getElementById("targetInput").value.trim(),
+          source_thread_id: (mode === "forward" || isPhoto) ? fwdSelected.thread : null,
+          from_own: (mode === "forward" || isPhoto) ? fwdSelected.from_own : false,
         });
-        showToast(`Started ${mode} ${data.job_id}`);
+        showToast(`Started ${mode} ${data.job_id} (${data.use_nc ? "with NC" : "without NC"})`);
+        refreshState();
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    async function fwdAdjust(jobId, delta, speed, interval) {
+      try {
+        const { data } = await api(`/api/forward/${encodeURIComponent(jobId)}/adjust`, "POST", {
+          delta: delta ?? null,
+          speed_mode: speed ?? null,
+          interval_sec: interval ?? null,
+        });
+        showToast(data.interval_sec ? `Delay ${data.interval_sec}s` : `Speed ${data.speed_mode}`);
         refreshState();
       } catch (e) { showToast(e.message, true); }
     }
@@ -6879,6 +7508,22 @@ HTML_PAGE = """<!DOCTYPE html>
       try {
         await api(`/api/forward/${encodeURIComponent(jobId)}/stop`, "POST");
         showToast(`Stopped forward ${jobId}`);
+        refreshState();
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    async function deleteForward(jobId) {
+      try {
+        await api(`/api/forward/${encodeURIComponent(jobId)}`, "DELETE");
+        showToast(`Deleted ${jobId}`);
+        refreshState();
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    async function clearStoppedForwards() {
+      try {
+        const { data } = await api("/api/forward/clear-stopped", "POST");
+        showToast(data.deleted ? `Cleared ${data.deleted} stopped job(s)` : "No stopped jobs to clear");
         refreshState();
       } catch (e) { showToast(e.message, true); }
     }
