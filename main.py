@@ -13,7 +13,7 @@
   (from a browser logged in at instagram.com) - same SESSION
   SECTION below, RP pastes them there as usual.
 ====================================================================
-Bot: @jarkammartiman2026  |  Owner: ρ 𝕣 ꪜ 𝕣 अब्बू ☽ (@prvrlot)
+Bot: @mamavurfakism  |  Owner: ρ 𝕣 ꪜ 𝕣 अब्बू ☽ (@prvrlot)
 
 This single file contains EVERYTHING: the command engine AND the
 live Instagram runner. There is no separate engine file, no demo
@@ -25,7 +25,7 @@ JUST RUN IT (no arguments):
 
 It asks you, in the terminal:
   1. GC thread link (paste the instagram.com/direct/t/<id>/ link)
-  2. @jarkammartiman2026 sessionid - either from the SESSION SECTION at the top of
+  2. @mamavurfakism sessionid - either from the SESSION SECTION at the top of
      this file (RP pastes it there once; then zero prompts) or from a
      hidden prompt (kept only in this process's
      memory, NEVER saved to a file, NEVER paste it in any chat)
@@ -46,7 +46,7 @@ Commands are owner/bot-admin ONLY (everyone else is ignored):
   !gcnc <name>  !showpfp @user
   !addbot <sessionid>  !bots  !removebot <number>   (multi-bot, below)
 
-MULTI-BOT: Bot 1 is the MAIN bot (@jarkammartiman2026). The owner can add more bot
+MULTI-BOT: Bot 1 is the MAIN bot (@mamavurfakism). The owner can add more bot
 accounts live from the GC with
   !addbot <sessionid>
 They join as Bot 2, Bot 3, Bot 4... with FULL authority, same as Bot 1
@@ -103,7 +103,7 @@ import urllib.request
 
 OWNER_NAME = "PRVR"
 OWNER_USERNAME = "prvrlot"          # owner account (always an admin)
-BOT_USERNAME = "jarkammartiman2026"            # the bot / userbot account
+BOT_USERNAME = "mamavurfakism"            # the bot / userbot account
 TZ = ZoneInfo("Asia/Kolkata")
 
 DSAY_MAX_SENDS = 1000              # !dsay ceiling per bot - RP's explicit
@@ -117,7 +117,7 @@ DSAY_INTERVAL_MS = 600             # !dsay gap per bot, milliseconds (RP)
 # to type a sessionid at startup again.
 #
 # HOW: open this file, paste each sessionid between the quotes below,
-# save, run. First entry = Bot 1 (must be @jarkammartiman2026). Add one line per
+# save, run. First entry = Bot 1 (must be @mamavurfakism). Add one line per
 # extra bot (Bot 2, 3, 4...) - those accounts must already be members
 # of the GC. GC_THREAD is optional: paste the GC thread id/link too
 # and the bot starts with ZERO prompts.
@@ -128,7 +128,7 @@ DSAY_INTERVAL_MS = 600             # !dsay gap per bot, milliseconds (RP)
 # back to the hidden startup prompts instead.
 # ==========================================================================
 SESSION_IDS = [
-     "54451749767%3A4VJG0q2x7MtIam%3A22%3AAYmio5DZFvGByoGaklIF-NBPtSe6iqBDusRFnn6G5g"
+     "59812693323%3Asv6dKXgqitE5fg%3A17%3AAYlmemnr65twp--89E0bykD7ibo0a1WFv60raiqbaA"
     
 ]
 GC_THREAD = "1896535104691399"
@@ -238,7 +238,7 @@ MENU_TEXT = """╭━━━━━━━━━━━━━━━━━━━━�
 [ SYSTEM INFORMATION ]
 
   ENGINE    :: ρ 𝕣 ꪜ 𝕣 अब्बू ☽ GC
-  INSTANCE  :: @jarkammartiman2026
+  INSTANCE  :: @mamavurfakism
   OPERATOR  :: ρ 𝕣 ꪜ 𝕣 अब्बू ☽
   STATUS    :: OPERATIONAL
   ACCESS    :: RESTRICTED
@@ -1059,7 +1059,7 @@ class UserbotEngine:
 # ==========================================================================
 
 
-BOT_USERNAME = "jarkammartiman2026"
+BOT_USERNAME = "mamavurfakism"
 # SPEED: reaction/slide latency ~= the poll interval (there is no DM
 # push for this client). Default poll is 1s and reactions/slides fire
 # the moment a poll sees the message; fleet polls are staggered 0.35s
@@ -1794,7 +1794,7 @@ class OnlineRunner:
                     "the add. Anyone on the default setting can be added "
                     "normally; this is not a bot problem.")
         if "not_admin" in raw:
-            return ("⚠️ @jarkammartiman2026 is not an admin of this GC - group "
+            return ("⚠️ @mamavurfakism is not an admin of this GC - group "
                     "actions (kick / admin changes) need GC admin. "
                     "Make the bot an admin in the group settings, "
                     "then try again.")
@@ -1804,10 +1804,10 @@ class OnlineRunner:
                     "settings in the Instagram app instead.")
         if "403" in raw:
             return (f"⚠️ Instagram refused that for @{username} (403). "
-                    "Usual cause: @jarkammartiman2026 is not an admin of this GC.")
+                    "Usual cause: @mamavurfakism is not an admin of this GC.")
         short = raw.splitlines()[0][:180] if raw else exc.__class__.__name__
         return (f"⚠️ Couldn't do that for @{username}: {short} "
-                "(usual cause: @jarkammartiman2026 is not a GC admin)")
+                "(usual cause: @mamavurfakism is not a GC admin)")
 
     def _private_thread_action(self, action: str, uid: int,
                                thread_id: int | None = None) -> bool:
@@ -2029,12 +2029,12 @@ def build_client(sessionid: str, expected_username: str | None = None):
         if not username:
             # Username not scraped from the page: fall back to the
             # session's user id, which for the main bot is a known
-            # constant (@jarkammartiman2026 = 33572921879, from its verified
+            # constant (@mamavurfakism = 33572921879, from its verified
             # mobile login). Any other id is refused as Bot 1.
             if int(client.user_id or 0) != 33572921879:
                 raise SystemExit(
                     "That session's user id does not match the main "
-                    "bot account (@jarkammartiman2026) and its username could not "
+                    "bot account (@mamavurfakism) and its username could not "
                     "be confirmed - refusing to run it as Bot 1.")
             username = expected_username
             print("[ρ 𝕣 ꪜ 𝕣 अब्बू ☽ 🐉] main-bot identity confirmed by user id "
@@ -2914,7 +2914,7 @@ class BotFleet:
     set of !react targets).
 
     Fleet v2 (RP, 2026-11-14): EVERY bot holds FULL authority, same as
-    Bot 1 - commands, GC actions, repeats. Bot 1 (@jarkammartiman2026) is the MAIN
+    Bot 1 - commands, GC actions, repeats. Bot 1 (@mamavurfakism) is the MAIN
     bot: it alone displays the !menu and handles the fleet commands
     (!addbot / !bots / !removebot). Duplicate replies are avoided by a
     fleet-wide CLAIM: the first bot to see a message executes its
@@ -3419,10 +3419,10 @@ def run_self_test() -> int:
                        active_path=Path(tempfile.mkdtemp()) / "active_gcs.json")
     r_main = OnlineRunner(engine, fake, thread_id=987654321,
                           poll_seconds=3, role="main", fleet=fleet_s)
-    fleet_s.register_main(r_main, "jarkammartiman2026")
+    fleet_s.register_main(r_main, "mamavurfakism")
     fakeB = FakeClient()
     fakeB.users = [_FakeUser(1, "irwnks"), _FakeUser(2, "friend1"),
-                   _FakeUser(7, "workerbot"), _FakeUser(8, "jarkammartiman2026")]
+                   _FakeUser(7, "workerbot"), _FakeUser(8, "mamavurfakism")]
     fake.users.append(_FakeUser(7, "workerbot"))
     r_b = OnlineRunner(engine, fakeB, thread_id=987654321,
                        poll_seconds=3, role="full", fleet=fleet_s)
@@ -3584,7 +3584,7 @@ def run_self_test() -> int:
     worker = FakeClient()
     fleet = BotFleet(engine, thread_id=987654321, poll_seconds=3,
                      active_path=Path(tempfile.mkdtemp()) / "active_gcs.json")
-    fleet.register_main(runner, "jarkammartiman2026")
+    fleet.register_main(runner, "mamavurfakism")
     runner.fleet = fleet  # the self-test's main runner joins the fleet
     msg = fleet.add_client(worker, "workerbot")
     check("fleet: Bot 2 added with FULL authority",
@@ -3761,8 +3761,8 @@ def run_self_test() -> int:
     fleetM.activate_thread(222222)
     rM = OnlineRunner(engM, fakeM, thread_id=111111, poll_seconds=3,
                       role="main", fleet=fleetM,
-                      bot_label="Bot 1 (@jarkammartiman2026, main)")
-    fleetM.register_main(rM, "jarkammartiman2026")
+                      bot_label="Bot 1 (@mamavurfakism, main)")
+    fleetM.register_main(rM, "mamavurfakism")
     fakeM.inboxes = {111111: [], 222222: []}
     rM.poll_once(111111)  # baselines
     rM.poll_once(222222)
@@ -3876,7 +3876,7 @@ def main(argv: list[str] | None = None) -> int:
         # a demo: --self-test / the engine file are the offline parts.
         try:
             print("=" * 60)
-            print("  ρ 𝕣 ꪜ 𝕣 अब्बू ☽ GC USERBOT - LIVE (bot @jarkammartiman2026, owner @irwnks)")
+            print("  ρ 𝕣 ꪜ 𝕣 अब्बू ☽ GC USERBOT - LIVE (bot @mamavurfakism, owner @irwnks)")
             print("=" * 60)
             args.thread = input(
                 "\nPaste your GC thread link (or just the thread number):\n> ").strip()
@@ -3885,7 +3885,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             if not args.session_file and not os.environ.get("IG_SESSIONID"):
                 sid = getpass.getpass(
-                    "Paste the @jarkammartiman2026 sessionid (hidden, nothing will show):\n> ").strip()
+                    "Paste the @mamavurfakism sessionid (hidden, nothing will show):\n> ").strip()
                 if not sid:
                     print("No sessionid given - exiting.")
                     return 1
