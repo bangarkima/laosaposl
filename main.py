@@ -13,8 +13,7 @@
   (from a browser logged in at instagram.com) - same SESSION
   SECTION below, RP pastes them there as usual.
 ====================================================================
-Bot: @jarkammartiman2026  |  Owner: ρ 𝕣 ꪜ 𝕣 अब्बू ☽ (@prvrlot
-)
+Bot: @jarkammartiman2026  |  Owner: ρ 𝕣 ꪜ 𝕣 अब्बू ☽ (@prvrlot)
 
 This single file contains EVERYTHING: the command engine AND the
 live Instagram runner. There is no separate engine file, no demo
@@ -103,8 +102,7 @@ import urllib.request
 # --------------------------------------------------------------------------
 
 OWNER_NAME = "PRVR"
-OWNER_USERNAME = "prvrlot
-"          # owner account (always an admin)
+OWNER_USERNAME = "prvrlot"          # owner account (always an admin)
 BOT_USERNAME = "jarkammartiman2026"            # the bot / userbot account
 TZ = ZoneInfo("Asia/Kolkata")
 
